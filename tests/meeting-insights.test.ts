@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { generateNativeMeetingInsights } from '../electron/meeting-insights.js';
+import { generateNativeMeetingInsights, plainerVariants } from '../electron/meeting-insights.js';
 
 test('meeting insights use the native task and recent transcript without an API key', async () => {
   const result = await generateNativeMeetingInsights({transcriptText: 'x'.repeat(3000) + '最近討論 API', targetLang: 'zh-TW'}, async request => {
@@ -10,7 +10,7 @@ test('meeting insights use the native task and recent transcript without an API 
     assert.equal(request.language, 'zh-TW');
     return {status: 'ok', text: JSON.stringify({summary: ' 測試 API ', topics: ['API', ''], reminders: []})};
   });
-  assert.deepEqual(result, {summary: '測試 API', topics: ['API'], reminders: []});
+  assert.deepEqual(result, {summary: '測試 API', topics: ['API'], reminders: [], reminderEvidence: []});
 });
 
 test('no transcript never calls the native model', async () => {
@@ -55,6 +55,7 @@ test('reminders require a matching quote within the recent excerpt', async () =>
     ],
   })}));
   assert.deepEqual(result.reminders, ['發布日期待確認', '測試 API']);
+  assert.deepEqual(result.reminderEvidence, ['發布日期還沒定', 'We should test the API tomorrow.']);
 });
 
 test('earlier context excluded from the native request cannot support a reminder', async () => {
@@ -66,4 +67,58 @@ test('earlier context excluded from the native request cannot support a reminder
 
 test('unstructured reminders are rejected instead of displayed as grounded results', async () => {
   await assert.rejects(generateNativeMeetingInsights({transcriptText: '測試', targetLang: 'zh-TW'}, async () => ({status: 'ok', text: '{"summary":"測試","topics":[],"reminders":["虛構建議"]}'})), /格式不完整/);
+});
+
+test('plainer variants drop time prefixes, then speaker labels, and are not repeated', () => {
+  const text = '[10:00] 遠端: 下週四發布。\n[10:01] 我方: 好的。';
+  assert.deepEqual(plainerVariants(text), [text, '遠端: 下週四發布。\n我方: 好的。', '下週四發布。\n好的。']);
+  assert.deepEqual(plainerVariants('只有一行沒有前綴'), ['只有一行沒有前綴']);
+});
+
+test('a generation failure is retried on plainer text and the quote is checked against the text that was sent', async () => {
+  const sent: string[] = [];
+  const result = await generateNativeMeetingInsights({transcriptText: '[10:00] 遠端: 發布日期還沒定。', targetLang: 'zh-TW'}, async request => {
+    sent.push(request.text);
+    if (request.text.startsWith('[')) return {status: 'error', reason: 'generation_failed'};
+    return {status: 'ok', text: JSON.stringify({summary: '發布日期待確認。', topics: [], reminders: [{text: '發布日期待確認', evidence: '發布日期還沒定'}]})};
+  });
+  assert.equal(sent.length, 2);
+  assert.deepEqual(result.reminders, ['發布日期待確認']);
+});
+
+test('every variant failing reports a specific, actionable message; other failures are not retried', async () => {
+  let calls = 0;
+  await assert.rejects(generateNativeMeetingInsights({transcriptText: '[10:00] 遠端: 你好世界。', targetLang: 'zh-TW'}, async () => { calls += 1; return {status: 'error', reason: 'generation_failed'}; }), /沒能產生洞察.*最近一段/);
+  assert.equal(calls, 3);
+  calls = 0;
+  await assert.rejects(generateNativeMeetingInsights({transcriptText: '[10:00] 遠端: 你好世界。', targetLang: 'zh-TW'}, async () => { calls += 1; return {status: 'error', reason: 'timeout'}; }), /逾時/);
+  assert.equal(calls, 1);
+});
+
+test('the native prompt pins the output language so a transcript in another language does not change it', async () => {
+  const { readFileSync } = await import('node:fs');
+  const swift = readFileSync(new URL('../swift/apple-intelligence.swift', import.meta.url), 'utf8');
+  const insights = swift.slice(swift.indexOf('request.task == "meeting-insights"'), swift.indexOf('request.task == "tidy"'));
+  assert.match(insights, /OUTPUT LANGUAGE: write the summary, every topic and the text of every reminder in \\\(language\), whatever language the transcript is in/);
+  assert.match(insights, /Traditional Chinese \(繁體中文\)/);
+  assert.match(insights, /not in the transcript's language/);
+});
+
+test('a reply that had to leave out the quoted reminders is passed on so the window can say so', async () => {
+  const skipped = async () => ({status: 'ok' as const, text: JSON.stringify({summary: '摘要', topics: ['預算'], reminders: [], remindersSkipped: true})});
+  const result = await generateNativeMeetingInsights({transcriptText: '測試', targetLang: 'zh-TW'}, skipped);
+  assert.equal(result.remindersSkipped, true);
+  assert.deepEqual(result.reminders, []);
+  const normal = await generateNativeMeetingInsights({transcriptText: '測試', targetLang: 'zh-TW'}, async () => ({status: 'ok' as const, text: '{"summary":"s","topics":[],"reminders":[]}'}));
+  assert.equal('remindersSkipped' in normal, false);
+});
+
+test('the native helper falls back from quoted reminders, to summary and topics, to a plain summary', async () => {
+  const { readFileSync } = await import('node:fs');
+  const swift = readFileSync(new URL('../swift/apple-intelligence.swift', import.meta.url), 'utf8');
+  const insights = swift.slice(swift.indexOf('request.task == "meeting-insights"'), swift.indexOf('request.task == "tidy"'));
+  const order = ['generating: MeetingInsights.self', 'generating: MeetingInsightsBasic.self', 'plainSession.respond'].map((needle) => insights.indexOf(needle));
+  assert.ok(order.every((index) => index > 0), 'all three tiers exist');
+  assert.deepEqual([...order].sort((a, b) => a - b), order, 'tried in this order');
+  assert.match(swift, /let remindersSkipped = true/);
 });

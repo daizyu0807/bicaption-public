@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import dataclasses
 import importlib
 import json
 import math
@@ -23,7 +24,7 @@ import urllib.error
 import urllib.request
 import wave
 import difflib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
@@ -171,7 +172,7 @@ def normalize_text(text: str) -> str:
 
 
 def normalize_dictation_final_text(text: str, output_style: str) -> str:
-    normalized = normalize_text(text)
+    normalized = normalize_text(strip_pause_boundary_markers(text))
     if output_style != "polished" or not normalized:
         return normalized
     return re.sub(r"[。．｡]+$", "", normalized)
@@ -1096,6 +1097,11 @@ class SessionConfig:
     meeting_local_speaker_fingerprint: str = ""
     meeting_notes_prompt: str = ""
     meeting_save_transcript: bool = True
+    meeting_dictionary_text: str = ""
+    meeting_diarization_enabled: bool = False
+    meeting_speaker_model_path: str = ""
+    meeting_diarization_threshold: float = 0.6  # keep equal to MEETING_SPEAKER_THRESHOLD (defined further down)
+    meeting_expected_speakers: int = 0  # 0 = not given; otherwise the most speakers one source may have
     meeting_transcript_directory: str = ""
 
 
@@ -1176,6 +1182,18 @@ def parse_dictation_dictionary(dictionary_text: str) -> list[DictationDictionary
     return entries
 
 
+_LATIN_WORD_CHARACTER = re.compile(r"[A-Za-z0-9_]")
+
+
+def dictation_term_pattern(term: str) -> re.Pattern[str]:
+    """Match a dictionary term case-insensitively. A side that begins or ends with a Latin letter or digit must not touch
+    another Latin letter or digit, but Chinese next to it is fine: Qwen3 and SenseVoice write "用cloudflow跑" with no
+    spaces, which the plain \\w boundary used to miss. A side that begins or ends with Chinese has no boundary."""
+    before = r"(?<![A-Za-z0-9_])" if _LATIN_WORD_CHARACTER.match(term[:1]) else ""
+    after = r"(?![A-Za-z0-9_])" if _LATIN_WORD_CHARACTER.match(term[-1:]) else ""
+    return re.compile(f"{before}{re.escape(term)}{after}", re.IGNORECASE)
+
+
 def has_dictation_context(text: str, context_terms: list[str]) -> bool:
     if not context_terms:
         return True
@@ -1183,8 +1201,7 @@ def has_dictation_context(text: str, context_terms: list[str]) -> bool:
     if not haystack:
         return False
     for term in context_terms:
-        pattern = re.compile(rf"(?<!\w){re.escape(term)}(?!\w)", re.IGNORECASE)
-        if pattern.search(haystack):
+        if dictation_term_pattern(term).search(haystack):
             return True
     return False
 
@@ -1198,7 +1215,7 @@ def apply_dictation_dictionary(text: str, dictionary_entries: list[DictationDict
         if entry.context_block and not has_dictation_context(result, entry.context_block):
             continue
         for variant in entry.error_variants:
-            pattern = re.compile(rf"(?<!\w){re.escape(variant)}(?!\w)", re.IGNORECASE)
+            pattern = dictation_term_pattern(variant)
             if not pattern.search(result):
                 continue
             result = pattern.sub(entry.canonical, result)
@@ -1244,6 +1261,15 @@ def choose_pause_boundary_punctuation(previous_text: str, next_text: str, bounda
         if rule.punctuation == "。" and re.search(rf"({'|'.join(map(re.escape, rule.tokens))})$", previous):
             return "。", f"{rule.category}:tail"
     return " ", "sentence_space_fallback"
+
+
+def strip_pause_boundary_markers(text: str) -> str:
+    return (
+        text
+        .replace(DICTATION_PARAGRAPH_BOUNDARY_MARKER, " ")
+        .replace(DICTATION_SENTENCE_BOUNDARY_MARKER, " ")
+        .replace(DICTATION_CLAUSE_BOUNDARY_MARKER, " ")
+    )
 
 
 def apply_pause_boundary_markers(text: str) -> str:
@@ -1345,8 +1371,11 @@ def apply_dictation_boundary_rollbacks(text: str) -> str:
 
 def apply_lightweight_dictation_punctuation(text: str, source_lang: str, output_style: str) -> str:
     normalized = normalize_text(text)
-    if not normalized or output_style != "polished":
+    if not normalized:
         return normalized
+    if output_style != "polished":
+        # Faithful mode adds no punctuation, but the internal pause markers must never reach the user's text.
+        return normalize_text(strip_pause_boundary_markers(normalized))
     normalized = apply_pause_boundary_markers(normalized)
 
     lowered_lang = (source_lang or "").lower()
@@ -2090,6 +2119,20 @@ def _apple_stt_fallback_for_missing_models(config: SessionConfig):
         return None
 
 
+DICTATION_VAD_SILENCE_MS = int(os.environ.get("BICAPTION_DICTATION_VAD_SILENCE_MS", "300"))
+
+
+def vad_silence_seconds(config: SessionConfig) -> float:
+    """Pause that closes a VAD segment.
+
+    Dictation cuts at a short pause so most of the speech is already recognized
+    when the key is released; punctuation still follows the real pause lengths.
+    """
+    if config.mode == "dictation":
+        return min(config.partial_stable_ms, DICTATION_VAD_SILENCE_MS) / 1000.0
+    return config.partial_stable_ms / 1000.0
+
+
 def get_streaming_transcriber(config: SessionConfig, announce: bool = True):
     if config.stt_model == "groq-whisper":
         if not (config.dictation_cloud_api_key or "").strip():
@@ -2139,7 +2182,7 @@ def get_streaming_transcriber(config: SessionConfig, announce: bool = True):
             emit({"type": "session_state", "state": "connecting", "detail": "Loading Breeze ASR model..."})
         try:
             return SenseVoiceTranscriber(
-                min_silence_duration=config.partial_stable_ms / 1000.0,
+                min_silence_duration=vad_silence_seconds(config),
                 session=get_breeze_gguf_model().new_session(),
             )
         except Exception as error:
@@ -2161,7 +2204,7 @@ def get_streaming_transcriber(config: SessionConfig, announce: bool = True):
             vocabulary = build_qwen3_vocabulary(
                 config.dictation_initial_prompt_text, config.dictation_dictionary_text, hotwords=config.dictation_hotwords)
             return SenseVoiceTranscriber(
-                min_silence_duration=config.partial_stable_ms / 1000.0,
+                min_silence_duration=vad_silence_seconds(config),
                 session=get_qwen3_model().new_session(vocabulary),
             )
         except Exception as error:
@@ -2176,7 +2219,7 @@ def get_streaming_transcriber(config: SessionConfig, announce: bool = True):
     vocabulary = None
     if config.mode == "dictation" and config.stt_model != "qwen3-asr":
         vocabulary = build_qwen3_vocabulary(config.dictation_initial_prompt_text, config.dictation_dictionary_text, hotwords=config.dictation_hotwords)
-    return SenseVoiceTranscriber(min_silence_duration=config.partial_stable_ms / 1000.0, vocabulary=vocabulary)
+    return SenseVoiceTranscriber(min_silence_duration=vad_silence_seconds(config), vocabulary=vocabulary)
 
 
 @dataclass
@@ -2189,6 +2232,8 @@ class TranscriptChunk:
     ended_at_ms: int
     confidence: float
     detected_lang: str = ""
+    # The speech this text came from (16 kHz mono float32). Only meeting transcribers fill it, for speaker clustering.
+    audio: Any = field(default=None, repr=False, compare=False)
 
 
 @dataclass
@@ -2241,6 +2286,293 @@ class MeetingChunk:
     speaker_profile_id: str = ""
     speaker_match_confidence: float = 0.0
 
+
+
+# Speaker clustering inside one meeting source. The CAM++ cosine of two clips of the same voice is high and of different
+# voices low; the threshold is NOT calibrated on real multi-speaker recordings yet (synthetic voices: same >= 0.88,
+# different <= 0.34; on real speech 1.5 s clips of one voice scored a median of 0.65 against each other).
+MEETING_SPEAKER_THRESHOLD = 0.6
+MEETING_SPEAKER_MAX_SPEAKERS = 8
+MEETING_SPEAKER_MIN_SAMPLES = int(SAMPLE_RATE * 1.2)  # shorter clips give unreliable embeddings
+MEETING_SPEAKER_CENTROID_WINDOW = 20  # a centroid averages at most this many clips so it can follow a changing voice
+# Short interjections ("對", "嗯，好") are too brief for a reliable embedding, so they may only switch to a speaker that
+# is already known, and only on strong evidence; they never start a speaker or move a centroid.
+MEETING_SPEAKER_SHORT_MIN_SAMPLES = int(SAMPLE_RATE * 0.4)
+MEETING_SPEAKER_SHORT_SWITCH_SIMILARITY = 0.55
+MEETING_SPEAKER_SHORT_SWITCH_MARGIN = 0.12
+# A very short clip scores low against every voice, so a wide gap over the current speaker also counts on its own.
+MEETING_SPEAKER_SHORT_SWITCH_WIDE_MARGIN = 0.2
+# A full-length clip leaves the previous speaker only when it is clearly closer to someone else, so noise on a
+# borderline clip does not flip the label back and forth inside one person's turn.
+MEETING_SPEAKER_SWITCH_MARGIN = 0.05
+# Only confident, long clips refine a centroid, so an interjection or a mixed clip cannot drag a voice model off course.
+MEETING_SPEAKER_UPDATE_MIN_SIMILARITY = 0.65
+MEETING_SPEAKER_UPDATE_MIN_SECONDS = 2.0
+# Starting a new speaker is the costly mistake (labels multiply and never merge back), so it needs strong evidence:
+# a clip long enough to trust AND clearly unlike everyone known. On real video audio one voice scored 0.5-0.85 against
+# itself and short clips of 1.3-2.5 s scored 0.36-0.58, which spawned six "speakers" for two people.
+MEETING_SPEAKER_NEW_MIN_SECONDS = 3.0
+MEETING_SPEAKER_NEW_MARGIN = 0.1  # a new speaker needs a best similarity below threshold minus this
+# End-of-meeting pass: the whole meeting is clustered again with every clip in view, which the live pass cannot do.
+MEETING_RECLUSTER_RELIABLE_SECONDS = 2.0  # only clips this long decide the clusters; shorter ones are placed afterwards
+MEETING_RECLUSTER_MAX_DECIDERS = 800
+MEETING_RECLUSTER_SMALL_CLUSTER_SECONDS = 4.0  # a cluster with less speech than this is merged away when it resembles another
+MEETING_RECLUSTER_SMALL_CLUSTER_MIN_SIMILARITY = 0.35
+
+
+class SpeakerClusterer:
+    """Greedy online clustering of speaker embeddings: join the closest centroid above the threshold, else start a new one."""
+
+    def __init__(self, threshold: float = MEETING_SPEAKER_THRESHOLD, max_speakers: int = MEETING_SPEAKER_MAX_SPEAKERS) -> None:
+        self.threshold = threshold
+        self.max_speakers = max_speakers
+        self.centroids: list[np.ndarray] = []
+        self.counts: list[int] = []
+        self.last_index = 0
+        self.last_similarity: float | None = None  # best cosine of the latest clip, None for the first clip
+        self.last_created = False
+
+    @staticmethod
+    def _unit(vector: Any) -> np.ndarray:
+        array = np.asarray(vector, dtype=np.float32)
+        norm = float(np.linalg.norm(array))
+        return array / norm if norm > 0 else array
+
+    def _similarities(self, unit: np.ndarray) -> list[float]:
+        return [float(np.dot(unit, centroid)) for centroid in self.centroids]
+
+    def _start_speaker(self, unit: np.ndarray, similarity: float | None) -> int:
+        self.centroids.append(unit)
+        self.counts.append(1)
+        self.last_index = len(self.centroids) - 1
+        self.last_similarity = similarity
+        self.last_created = True
+        return self.last_index
+
+    def _refine(self, index: int, unit: np.ndarray) -> None:
+        count = min(self.counts[index], MEETING_SPEAKER_CENTROID_WINDOW)
+        self.centroids[index] = self._unit(self.centroids[index] * count + unit)
+        self.counts[index] += 1
+
+    def assign(self, vector: Any, seconds: float = MEETING_SPEAKER_UPDATE_MIN_SECONDS) -> int:
+        """A full-length clip: join the closest speaker, or start a new one when the clip is long and nobody is anywhere near."""
+        unit = self._unit(vector)
+        self.last_created = False
+        if not self.centroids:
+            return self._start_speaker(unit, None)
+        similarities = self._similarities(unit)
+        best = int(np.argmax(similarities))
+        self.last_similarity = similarities[best]
+        if (
+            similarities[best] < self.threshold - MEETING_SPEAKER_NEW_MARGIN
+            and seconds >= MEETING_SPEAKER_NEW_MIN_SECONDS
+            and len(self.centroids) < self.max_speakers
+        ):
+            return self._start_speaker(unit, similarities[best])
+        previous = self.last_index
+        # Stay with the previous speaker unless the clip is clearly closer to someone else.
+        if best != previous and previous < len(similarities) and similarities[previous] >= self.threshold \
+                and similarities[best] - similarities[previous] < MEETING_SPEAKER_SWITCH_MARGIN:
+            best = previous
+        if similarities[best] >= MEETING_SPEAKER_UPDATE_MIN_SIMILARITY and seconds >= MEETING_SPEAKER_UPDATE_MIN_SECONDS:
+            self._refine(best, unit)
+        elif len(self.centroids) == 1 and self.counts[0] < 3:
+            self._refine(best, unit)  # the very first clips have nothing better to build the voice from
+        self.last_index = best
+        return best
+
+    def assign_short(self, vector: Any) -> int:
+        """A short interjection: keep the current speaker unless a known speaker is clearly and strongly closer."""
+        unit = self._unit(vector)
+        self.last_created = False
+        if not self.centroids:
+            self.last_similarity = None
+            return self.last_index
+        similarities = self._similarities(unit)
+        best = int(np.argmax(similarities))
+        self.last_similarity = similarities[best]
+        previous = self.last_index if self.last_index < len(similarities) else 0
+        margin = similarities[best] - similarities[previous]
+        if best != previous and (
+            margin >= MEETING_SPEAKER_SHORT_SWITCH_WIDE_MARGIN
+            or (similarities[best] >= MEETING_SPEAKER_SHORT_SWITCH_SIMILARITY and margin >= MEETING_SPEAKER_SHORT_SWITCH_MARGIN)
+        ):
+            self.last_index = best
+            return best
+        return previous
+
+
+def recluster_meeting_speakers(
+    clips: list[tuple[np.ndarray | None, float]],
+    threshold: float = MEETING_SPEAKER_THRESHOLD,
+    expected_speakers: int = 0,
+    trace: list[str] | None = None,
+) -> list[int]:
+    """Cluster the speaker embeddings of one source again after the meeting, with every clip in view.
+
+    `clips` are (embedding or None, seconds) in time order; the result is a 0-based speaker number per clip, numbered by first
+    appearance. Long clips decide the clusters (average linkage on cosine similarity, stopping below threshold - 0.1 like the
+    live pass). Clusters with very little speech that resemble another are merged away, and `expected_speakers`, when given,
+    is an upper bound. Shorter clips join the closest cluster; the shortest keep the previous clip's speaker."""
+    if not clips:
+        return []
+    merge_floor = threshold - MEETING_SPEAKER_NEW_MARGIN
+    units: list[np.ndarray | None] = []
+    for vector, _seconds in clips:
+        if vector is None:
+            units.append(None)
+            continue
+        array = np.asarray(vector, dtype=np.float32)
+        norm = float(np.linalg.norm(array))
+        units.append(array / norm if norm > 0 else None)
+    reliable = [i for i, (_v, seconds) in enumerate(clips) if units[i] is not None and seconds >= MEETING_RECLUSTER_RELIABLE_SECONDS]
+    if trace is not None:
+        trace.append(f"clips={len(clips)} reliable={len(reliable)} merge_floor={merge_floor:.2f} expected={expected_speakers or '-'}")
+    if not reliable:
+        return [0] * len(clips)
+    if len(reliable) > MEETING_RECLUSTER_MAX_DECIDERS:
+        # A very long meeting: the longest clips decide the clusters (the cost grows with the cube of their number), the rest are placed after.
+        keep = set(sorted(reliable, key=lambda i: -clips[i][1])[:MEETING_RECLUSTER_MAX_DECIDERS])
+        reliable = [i for i in reliable if i in keep]
+
+    members: list[list[int]] = [[i] for i in reliable]
+    weights: list[float] = [clips[i][1] for i in reliable]
+    matrix = np.array([[float(np.dot(units[a], units[b])) for b in reliable] for a in reliable])  # type: ignore[arg-type]
+    # Average linkage weighted by seconds: a cluster's similarity to another is the mean over all of its clip pairs, so one odd clip
+    # cannot pull two different voices together and a single stray clip does not become a cluster of its own.
+    pair_weight = np.outer(weights, weights)
+    totals = matrix * pair_weight  # sum of w_i * w_j * s_ij, kept per pair of clusters
+    totals_by_cluster = totals.copy()
+
+    def merge(a: int, b: int) -> None:
+        nonlocal totals_by_cluster, pair_weight
+        totals_by_cluster[a, :] += totals_by_cluster[b, :]
+        totals_by_cluster[:, a] += totals_by_cluster[:, b]
+        pair_weight = np.outer(weights, weights)
+        members[a] += members[b]
+        weights[a] += weights[b]
+        keep = [k for k in range(len(members)) if k != b]
+        totals_by_cluster = totals_by_cluster[np.ix_(keep, keep)]
+        del members[b], weights[b]
+        pair_weight = np.outer(weights, weights)
+
+    def similarity_matrix() -> np.ndarray:
+        return totals_by_cluster / pair_weight
+
+    cap = expected_speakers if expected_speakers > 0 else 0
+
+    def closest_pair() -> tuple[float, int, int]:
+        sims = np.where(np.triu(np.ones(sims_shape := (len(members), len(members))), k=1) > 0, similarity_matrix(), -2.0)
+        flat = int(np.argmax(sims))
+        a, b = divmod(flat, sims_shape[1])
+        return float(sims[a, b]), a, b
+
+    while len(members) > 1:
+        similarity, a, b = closest_pair()
+        if similarity < merge_floor:
+            if trace is not None:
+                trace.append(f"stop: closest pair sim={similarity:.2f} < floor; clusters={len(members)} seconds={[round(w, 1) for w in weights]}")
+            break
+        merge(a, b)
+    # Little speech and a resemblance to someone else: a stray, not a person. Skipped while the count is within the expected one.
+    while len(members) > 1 and not (cap and len(members) <= cap):
+        smallest = min(range(len(weights)), key=lambda k: weights[k])
+        if weights[smallest] >= MEETING_RECLUSTER_SMALL_CLUSTER_SECONDS:
+            break
+        sims = similarity_matrix()[smallest].copy()
+        sims[smallest] = -2.0
+        nearest = int(np.argmax(sims))
+        if sims[nearest] < MEETING_RECLUSTER_SMALL_CLUSTER_MIN_SIMILARITY:
+            break
+        if trace is not None:
+            trace.append(f"absorb: cluster of {weights[smallest]:.1f}s into one of {weights[nearest]:.1f}s (sim={sims[nearest]:.2f})")
+        merge(nearest, smallest)
+    # Only then enforce the expected count, so it removes the least distinct voices rather than whatever merges first.
+    while cap and len(members) > cap:
+        _similarity, a, b = closest_pair()
+        merge(a, b)
+
+    centroids: list[np.ndarray] = []
+    for indexes in members:
+        total = np.sum([units[i] * clips[i][1] for i in indexes], axis=0)  # type: ignore[operator]
+        norm = float(np.linalg.norm(total))
+        centroids.append(total / norm if norm > 0 else total)
+
+    labels: list[int | None] = [None] * len(clips)
+    for cluster, indexes in enumerate(members):
+        for i in indexes:
+            labels[i] = cluster
+    previous: int | None = None
+    for i, (_vector, seconds) in enumerate(clips):
+        if labels[i] is None and units[i] is not None:
+            similarities = [float(np.dot(units[i], centroid)) for centroid in centroids]
+            best = int(np.argmax(similarities))
+            if seconds >= MEETING_SPEAKER_MIN_SAMPLES / SAMPLE_RATE:
+                labels[i] = best
+            elif seconds >= MEETING_SPEAKER_SHORT_MIN_SAMPLES / SAMPLE_RATE and previous is not None:
+                # An interjection: it leaves the previous speaker only on the same strong evidence the live pass asks for.
+                margin = similarities[best] - similarities[previous]
+                if best != previous and (
+                    margin >= MEETING_SPEAKER_SHORT_SWITCH_WIDE_MARGIN
+                    or (similarities[best] >= MEETING_SPEAKER_SHORT_SWITCH_SIMILARITY and margin >= MEETING_SPEAKER_SHORT_SWITCH_MARGIN)
+                ):
+                    labels[i] = best
+        if labels[i] is None:
+            labels[i] = previous
+        previous = labels[i]
+    following: int | None = None
+    for i in range(len(labels) - 1, -1, -1):
+        if labels[i] is None:
+            labels[i] = following
+        following = labels[i]
+    order: dict[int, int] = {}
+    result: list[int] = []
+    for label in labels:
+        key = 0 if label is None else label
+        if key not in order:
+            order[key] = len(order)
+        result.append(order[key])
+    return result
+
+
+def stable_speaker_numbers(live: list[int], final: list[int], weights: list[float]) -> list[int]:
+    """Give each final cluster the live speaker number it overlaps most (by seconds), when nobody else claimed it, so the
+    names the user already typed stay attached to the right voice; the rest take the lowest numbers left."""
+    overlap: dict[tuple[int, int], float] = {}
+    for old, new, weight in zip(live, final, weights):
+        overlap[(new, old)] = overlap.get((new, old), 0.0) + weight
+    mapping: dict[int, int] = {}
+    taken: set[int] = set()
+    for (new, old), _weight in sorted(overlap.items(), key=lambda item: -item[1]):
+        if new in mapping or old in taken:
+            continue
+        mapping[new] = old
+        taken.add(old)
+    next_free = 0
+    for new in sorted(set(final)):
+        if new in mapping:
+            continue
+        while next_free in taken:
+            next_free += 1
+        mapping[new] = next_free
+        taken.add(next_free)
+    return [mapping[new] for new in final]
+
+
+class SpeakerEmbedder:
+    """CAM++ speaker embeddings through sherpa-onnx."""
+
+    def __init__(self, model_path: str) -> None:
+        extractor_config = sherpa_onnx.SpeakerEmbeddingExtractorConfig(model=model_path, num_threads=1)
+        if not extractor_config.validate():
+            raise RuntimeError(f"speaker embedding model is not usable: {model_path}")
+        self._extractor = sherpa_onnx.SpeakerEmbeddingExtractor(extractor_config)
+
+    def embed(self, audio: np.ndarray) -> np.ndarray:
+        stream = self._extractor.create_stream()
+        stream.accept_waveform(sample_rate=SAMPLE_RATE, waveform=np.asarray(audio, dtype=np.float32))
+        stream.input_finished()
+        return np.asarray(self._extractor.compute(stream), dtype=np.float32)
 
 
 def run_transcribe_probe(model_path: str = "", audio_path: str = "") -> dict[str, Any]:
@@ -2802,6 +3134,10 @@ class AudioCapture:
 
 MAX_SPEECH_SECONDS = 10.0  # Force segment split for multi-speaker scenarios
 MIN_SPEECH_SAMPLES = int(SAMPLE_RATE * 0.3)  # Ignore segments shorter than 0.3s
+VAD_THRESHOLD = 0.25  # Silero speech probability needed to start a segment
+VAD_PRE_ROLL_MS = 200  # Audio kept before each VAD speech start so leading consonants reach the recognizer
+VAD_END_PAD_MS = 150  # Audio kept after each speech end (Silero-probability segmenter only)
+VAD_HISTORY_SECONDS = 65  # Covers the VAD's 60s buffer (segments can run past MAX_SPEECH_SECONDS) plus pre-roll
 
 
 _JUNK_TERMS = {"undefined", "null", "none"}
@@ -3213,21 +3549,300 @@ def reset_sensevoice_recognizer_cache() -> None:
         _sensevoice_recognizer = None
 
 
-class SenseVoiceTranscriber:
-    """VAD + SenseVoice offline recognizer for near-realtime transcription."""
+@dataclass
+class VadSegment:
+    samples: np.ndarray  # audio to recognize: speech, prefixed with pre-roll when available
+    speech_samples: int  # length of the speech itself (pre-roll excluded)
+    start_ms: int  # stream time where the speech starts (pre-roll excluded)
+    end_ms: int
 
-    def __init__(self, min_silence_duration: float = 0.3, vocabulary: list[str] | None = None, session=None) -> None:
-        self.recognizer = session if session is not None else acquire_sensevoice_session(vocabulary)
+
+class VadSegmenter:
+    """Silero VAD over a continuous stream.
+
+    Keeps a short history of accepted audio so that each completed segment can
+    be returned with a pre-roll, and maps the VAD's sample offsets back to
+    stream time so segment timestamps follow the actual speech position rather
+    than the moment the segment was closed.
+    """
+
+    def __init__(
+        self,
+        min_silence_duration: float,
+        pre_roll_ms: int | None = None,
+        threshold: float | None = None,
+    ) -> None:
         vad_config = sherpa_onnx.VadModelConfig()
         vad_config.silero_vad.model = SILERO_VAD_MODEL
         vad_config.silero_vad.min_silence_duration = max(0.12, min(1.2, float(min_silence_duration)))
         vad_config.silero_vad.min_speech_duration = 0.1
         vad_config.silero_vad.max_speech_duration = MAX_SPEECH_SECONDS
-        vad_config.silero_vad.threshold = 0.25
+        vad_config.silero_vad.threshold = VAD_THRESHOLD if threshold is None else float(threshold)
         vad_config.sample_rate = SAMPLE_RATE
         self.vad = sherpa_onnx.VoiceActivityDetector(vad_config, buffer_size_in_seconds=60)
         self.vad_window = 512  # Silero VAD window for 16kHz
-        self._vad_buf = np.array([], dtype=np.float32)
+        self.pre_roll_samples = int(SAMPLE_RATE * max(0, VAD_PRE_ROLL_MS if pre_roll_ms is None else pre_roll_ms) / 1000)
+        self._pending = np.zeros(0, dtype=np.float32)
+        self._history: list[np.ndarray] = []  # recent VAD windows, oldest first
+        self._history_start = 0  # absolute sample index of _history[0][0]
+        self._history_size = 0
+        self._origin_ms: int | None = None  # stream time of sample 0
+        self._last_end = 0  # absolute sample index where the previous segment ended
+
+    def _accept(self, window: np.ndarray) -> None:
+        self.vad.accept_waveform(window)
+        self._history.append(window)
+        self._history_size += window.size
+        while self._history_size - self._history[0].size >= SAMPLE_RATE * VAD_HISTORY_SECONDS:
+            dropped = self._history.pop(0)
+            self._history_start += dropped.size
+            self._history_size -= dropped.size
+
+    def _audio(self, start: int, end: int) -> np.ndarray:
+        """Accepted audio for absolute sample range [start, end)."""
+        start = max(start, self._history_start)
+        if end <= start:
+            return np.zeros(0, dtype=np.float32)
+        joined = np.concatenate(self._history) if self._history else np.zeros(0, dtype=np.float32)
+        return joined[start - self._history_start:end - self._history_start]
+
+    def feed(self, samples: np.ndarray, base_time_ms: int) -> list[VadSegment]:
+        if self._origin_ms is None:
+            self._origin_ms = int(base_time_ms)
+        self._pending = np.concatenate([self._pending, samples.reshape(-1).astype(np.float32, copy=False)])
+        while self._pending.size >= self.vad_window:
+            window = self._pending[:self.vad_window]
+            self._pending = self._pending[self.vad_window:]
+            self._accept(window)
+        return self._drain()
+
+    def flush(self) -> list[VadSegment]:
+        if self._pending.size > 0:
+            padding = (self.vad_window - self._pending.size % self.vad_window) % self.vad_window
+            padded = np.pad(self._pending, (0, padding))
+            self._pending = np.zeros(0, dtype=np.float32)
+            while padded.size > 0:
+                self._accept(padded[:self.vad_window])
+                padded = padded[self.vad_window:]
+        silence_windows = int(math.ceil(0.35 * SAMPLE_RATE / self.vad_window))
+        for _ in range(max(1, silence_windows)):
+            self._accept(np.zeros(self.vad_window, dtype=np.float32))
+        return self._drain()
+
+    def _segment(self, start: int, end: int, pre_from: int | None = None) -> VadSegment:
+        origin = self._origin_ms or 0
+        audio_from = start if pre_from is None else pre_from
+        self._last_end = max(self._last_end, end)
+        return VadSegment(
+            samples=self._audio(audio_from, end),
+            speech_samples=end - start,
+            start_ms=origin + int(start * 1000 / SAMPLE_RATE),
+            end_ms=origin + int(end * 1000 / SAMPLE_RATE),
+        )
+
+    def _drain(self) -> list[VadSegment]:
+        segments: list[VadSegment] = []
+        while not self.vad.empty():
+            speech = self.vad.front
+            start = max(int(speech.start), self._history_start)
+            end = int(speech.start) + len(speech.samples)
+            self.vad.pop()
+            pre_from = None
+            if self.pre_roll_samples:
+                # Never reach back into the previous segment, so no word is recognized twice.
+                candidate = max(start - self.pre_roll_samples, self._last_end, self._history_start)
+                if candidate < start:
+                    pre_from = candidate
+            segments.append(self._segment(start, end, pre_from))
+        return segments
+
+
+class ProbVadSegmenter(VadSegmenter):
+    """Silero VAD run directly on its speech probabilities, segmented the way
+    Silero's own get_speech_timestamps does it.
+
+    Differences from the sherpa-onnx detector used by VadSegmenter:
+    - the exit threshold (neg_threshold) can be set independently of the start threshold;
+    - a segment reaching the maximum length is cut at the longest pause inside it
+      (at least `min_silence_at_max_ms`) instead of a forced cut;
+    - optional padding after the speech end.
+    Requires onnxruntime, because sherpa-onnx does not expose per-window probabilities.
+    """
+
+    def __init__(
+        self,
+        min_silence_duration: float,
+        pre_roll_ms: int | None = None,
+        threshold: float | None = None,
+        neg_threshold: float | None = None,
+        split_at_longest_pause: bool = True,
+        end_pad_ms: int = 0,
+        min_silence_at_max_ms: int = 98,
+        max_speech_seconds: float = MAX_SPEECH_SECONDS,
+    ) -> None:
+        import onnxruntime  # noqa: PLC0415 - optional dependency, only needed for this segmenter
+
+        options = onnxruntime.SessionOptions()
+        options.intra_op_num_threads = 1
+        options.inter_op_num_threads = 1
+        self._session = onnxruntime.InferenceSession(SILERO_VAD_MODEL, sess_options=options, providers=["CPUExecutionProvider"])
+        names = {i.name for i in self._session.get_inputs()}
+        if names != {"x", "h", "c"}:
+            # Silero v5 models also need 64 context samples before every window; only v4 is supported here.
+            raise RuntimeError(f"unsupported Silero VAD model inputs: {sorted(names)}")
+        self._reset_model_state()
+        self.vad_window = 512
+        self.threshold = VAD_THRESHOLD if threshold is None else float(threshold)
+        self.neg_threshold = max(self.threshold - 0.15, 0.01) if neg_threshold is None else float(neg_threshold)
+        self.min_silence_samples = int(max(0.12, min(1.2, float(min_silence_duration))) * SAMPLE_RATE)
+        self.min_speech_samples = int(0.1 * SAMPLE_RATE)
+        self.max_speech_samples = int(max_speech_seconds * SAMPLE_RATE)
+        self.min_silence_at_max_samples = int(min_silence_at_max_ms * SAMPLE_RATE / 1000)
+        self.split_at_longest_pause = bool(split_at_longest_pause)
+        self.end_pad_samples = int(max(0, end_pad_ms) * SAMPLE_RATE / 1000)
+        self.pre_roll_samples = int(SAMPLE_RATE * max(0, VAD_PRE_ROLL_MS if pre_roll_ms is None else pre_roll_ms) / 1000)
+        self._pending = np.zeros(0, dtype=np.float32)
+        self._history: list[np.ndarray] = []
+        self._history_start = 0
+        self._history_size = 0
+        self._origin_ms: int | None = None
+        self._last_end = 0
+        self._cursor = 0  # absolute sample index of the next window
+        self._triggered = False
+        self._start = 0
+        self._temp_end = 0
+        self._possible_ends: list[tuple[int, int]] = []
+        self._ready: list[tuple[int, int]] = []  # [start, end) segments decided but awaiting their end padding
+
+    def _reset_model_state(self) -> None:
+        self._h = np.zeros((2, 1, 64), dtype=np.float32)
+        self._c = np.zeros((2, 1, 64), dtype=np.float32)
+
+    def _prob(self, window: np.ndarray) -> float:
+        x = window.reshape(1, -1).astype(np.float32, copy=False)
+        prob, self._h, self._c = self._session.run(None, {"x": x, "h": self._h, "c": self._c})
+        return float(np.asarray(prob).reshape(-1)[0])
+
+    def _close(self, start: int, end: int) -> None:
+        if end - start > self.min_speech_samples:
+            self._ready.append((start, end))
+
+    def _accept(self, window: np.ndarray) -> None:
+        cur = self._cursor
+        self._cursor += window.size
+        self._history.append(window)
+        self._history_size += window.size
+        while self._history_size - self._history[0].size >= SAMPLE_RATE * VAD_HISTORY_SECONDS:
+            dropped = self._history.pop(0)
+            self._history_start += dropped.size
+            self._history_size -= dropped.size
+        prob = self._prob(window)
+
+        if prob >= self.threshold and self._temp_end:
+            silence = cur - self._temp_end
+            if silence > self.min_silence_at_max_samples:
+                self._possible_ends.append((self._temp_end, silence))
+            self._temp_end = 0
+        if prob >= self.threshold and not self._triggered:
+            self._triggered = True
+            self._start = cur
+            return
+        if self._triggered and cur - self._start > self.max_speech_samples:
+            if self.split_at_longest_pause and self._possible_ends:
+                pause_start, pause_len = max(self._possible_ends, key=lambda item: item[1])
+                self._close(self._start, pause_start)
+                self._start = pause_start + pause_len
+            else:
+                self._close(self._start, cur)
+                self._triggered = False
+            self._temp_end = 0
+            self._possible_ends = []
+            return
+        if prob < self.neg_threshold and self._triggered:
+            if not self._temp_end:
+                self._temp_end = cur
+            if cur - self._temp_end >= self.min_silence_samples:
+                self._close(self._start, self._temp_end)
+                self._triggered = False
+                self._temp_end = 0
+                self._possible_ends = []
+
+    def _drain(self) -> list[VadSegment]:
+        segments: list[VadSegment] = []
+        while self._ready:
+            start, end = self._ready[0]
+            padded_end = end + self.end_pad_samples
+            if padded_end > self._cursor and not self._flushing:
+                break  # wait until the end padding has been captured
+            self._ready.pop(0)
+            padded_end = min(padded_end, self._cursor)
+            next_start = self._ready[0][0] if self._ready else (self._start if self._triggered else None)
+            if next_start is not None:
+                padded_end = min(padded_end, max(end, next_start))  # never pad into the next segment
+            pre_from = None
+            if self.pre_roll_samples:
+                candidate = max(start - self.pre_roll_samples, self._last_end, self._history_start)
+                if candidate < start:
+                    pre_from = candidate
+            segment = self._segment(start, end, pre_from)
+            if padded_end > end:
+                segment.samples = self._audio(pre_from if pre_from is not None else start, padded_end)
+                self._last_end = max(self._last_end, padded_end)
+            segments.append(segment)
+        return segments
+
+    _flushing = False
+
+    def flush(self) -> list[VadSegment]:
+        if self._pending.size > 0:
+            padding = (self.vad_window - self._pending.size % self.vad_window) % self.vad_window
+            padded = np.pad(self._pending, (0, padding))
+            self._pending = np.zeros(0, dtype=np.float32)
+            while padded.size > 0:
+                self._accept(padded[:self.vad_window])
+                padded = padded[self.vad_window:]
+        if self._triggered:
+            self._close(self._start, self._temp_end or self._cursor)
+            self._triggered = False
+            self._temp_end = 0
+            self._possible_ends = []
+        self._flushing = True
+        try:
+            return self._drain()
+        finally:
+            self._flushing = False
+
+
+def make_vad_segmenter(min_silence_duration: float) -> VadSegmenter:
+    """Segmenter used by the VAD-based transcribers.
+
+    Prefers the Silero-probability segmenter (cuts over-long segments at the
+    longest pause, pads the speech end); falls back to the sherpa-onnx detector
+    when onnxruntime is not installed.
+    """
+    try:
+        return ProbVadSegmenter(min_silence_duration, end_pad_ms=VAD_END_PAD_MS)
+    except Exception as error:  # missing onnxruntime, unreadable or unsupported model, runtime load failure
+        trace_debug(f"Silero probability VAD unavailable, using sherpa-onnx VAD segmentation: {error}")
+        return VadSegmenter(min_silence_duration)
+
+
+class SenseVoiceTranscriber:
+    """VAD + SenseVoice offline recognizer for near-realtime transcription."""
+
+    def __init__(
+        self,
+        min_silence_duration: float = 0.3,
+        vocabulary: list[str] | None = None,
+        session=None,
+        pre_roll_ms: int | None = None,
+        vad_threshold: float | None = None,
+        segmenter: VadSegmenter | None = None,
+    ) -> None:
+        self.recognizer = session if session is not None else acquire_sensevoice_session(vocabulary)
+        if segmenter is None and pre_roll_ms is None and vad_threshold is None:
+            segmenter = make_vad_segmenter(min_silence_duration)
+        self.segmenter = segmenter or VadSegmenter(min_silence_duration, pre_roll_ms=pre_roll_ms, threshold=vad_threshold)
         self.finalized_ids: set[str] = set()
         self._segment_counter = 0
 
@@ -3236,32 +3851,28 @@ class SenseVoiceTranscriber:
         raw_text, raw_lang = self.recognizer.recognize(audio)
         return normalize_text(raw_text), parse_sensevoice_lang(raw_lang)
 
-    def _process_vad_queue(self, base_time_ms: int) -> list[TranscriptChunk]:
-        """Process all completed speech segments from VAD queue."""
+    def _transcribe_segments(self, segments: list[VadSegment]) -> list[TranscriptChunk]:
+        """Recognize completed VAD speech segments."""
         results: list[TranscriptChunk] = []
-        while not self.vad.empty():
-            speech = self.vad.front
-            speech_samples = np.array(speech.samples, dtype=np.float32)
-            self.vad.pop()
-
-            if len(speech_samples) < MIN_SPEECH_SAMPLES:
+        for segment in segments:
+            if segment.speech_samples < MIN_SPEECH_SAMPLES:
                 continue
 
-            text, lang = self._recognize(speech_samples)
+            text, lang = self._recognize(segment.samples)
             if not text or len(text.replace(" ", "")) < 2:
                 continue
 
             self._segment_counter += 1
-            duration_ms = int(len(speech_samples) / SAMPLE_RATE * 1000)
             results.append(TranscriptChunk(
                 mode=_emit_context["mode"],
                 session_id=_emit_context["sessionId"],
                 segment_id=f"seg-{self._segment_counter}",
                 source_text=text,
-                started_at_ms=base_time_ms,
-                ended_at_ms=base_time_ms + duration_ms,
+                started_at_ms=segment.start_ms,
+                ended_at_ms=segment.end_ms,
                 confidence=0.0,
                 detected_lang=lang,
+                audio=segment.samples,
             ))
         return results
 
@@ -3269,29 +3880,10 @@ class SenseVoiceTranscriber:
         """Feed audio samples and return any completed speech segments."""
         if samples.size == 0:
             return []
-
-        self._vad_buf = np.concatenate([self._vad_buf, samples.reshape(-1)])
-
-        # Feed VAD in window-sized chunks
-        while len(self._vad_buf) >= self.vad_window:
-            chunk = self._vad_buf[:self.vad_window]
-            self._vad_buf = self._vad_buf[self.vad_window:]
-            self.vad.accept_waveform(chunk)
-
-        return self._process_vad_queue(base_time_ms)
+        return self._transcribe_segments(self.segmenter.feed(samples, base_time_ms))
 
     def flush(self, base_time_ms: int) -> list[TranscriptChunk]:
-        if self._vad_buf.size > 0:
-            padded = np.pad(self._vad_buf, (0, max(0, self.vad_window - self._vad_buf.size % self.vad_window) % self.vad_window))
-            while padded.size > 0:
-                chunk = padded[:self.vad_window]
-                padded = padded[self.vad_window:]
-                self.vad.accept_waveform(chunk)
-            self._vad_buf = np.zeros(0, dtype=np.float32)
-        silence_windows = int(math.ceil(0.35 * SAMPLE_RATE / self.vad_window))
-        for _ in range(max(1, silence_windows)):
-            self.vad.accept_waveform(np.zeros(self.vad_window, dtype=np.float32))
-        return self._process_vad_queue(base_time_ms)
+        return self._transcribe_segments(self.segmenter.flush())
 
     def transcribe_buffer(self, audio: np.ndarray, base_time_ms: int) -> list[TranscriptChunk]:
         if audio.size < MIN_SPEECH_SAMPLES:
@@ -3322,18 +3914,19 @@ class BreezeAsrMeetingTranscriber(BreezeAsrBatchTranscriber):
     speech segment.
     """
 
-    def __init__(self, source_lang: str = "auto", min_silence_duration: float = 0.3) -> None:
+    def __init__(
+        self,
+        source_lang: str = "auto",
+        min_silence_duration: float = 0.3,
+        pre_roll_ms: int | None = None,
+        vad_threshold: float | None = None,
+    ) -> None:
         super().__init__(source_lang=source_lang)
-        vad_config = sherpa_onnx.VadModelConfig()
-        vad_config.silero_vad.model = SILERO_VAD_MODEL
-        vad_config.silero_vad.min_silence_duration = max(0.12, min(1.2, float(min_silence_duration)))
-        vad_config.silero_vad.min_speech_duration = 0.1
-        vad_config.silero_vad.max_speech_duration = MAX_SPEECH_SECONDS
-        vad_config.silero_vad.threshold = 0.25
-        vad_config.sample_rate = SAMPLE_RATE
-        self.vad = sherpa_onnx.VoiceActivityDetector(vad_config, buffer_size_in_seconds=60)
-        self.vad_window = 512
-        self._vad_buf = np.array([], dtype=np.float32)
+        if pre_roll_ms is None and vad_threshold is None:
+            self.segmenter = make_vad_segmenter(min_silence_duration)
+        else:
+            self.segmenter = VadSegmenter(min_silence_duration, pre_roll_ms=pre_roll_ms, threshold=vad_threshold)
+
 
     def transcribe_buffer(self, audio: np.ndarray, base_time_ms: int) -> list[TranscriptChunk]:
         if audio.size < MIN_SPEECH_SAMPLES:
@@ -3364,39 +3957,25 @@ class BreezeAsrMeetingTranscriber(BreezeAsrBatchTranscriber):
             detected_lang=detected_lang,
         )]
 
-    def _process_vad_queue(self, base_time_ms: int) -> list[TranscriptChunk]:
+    def _transcribe_segments(self, segments: list[VadSegment]) -> list[TranscriptChunk]:
         results: list[TranscriptChunk] = []
-        while not self.vad.empty():
-            speech = self.vad.front
-            speech_samples = np.array(speech.samples, dtype=np.float32)
-            self.vad.pop()
-            results.extend(self.transcribe_buffer(speech_samples, base_time_ms))
+        for segment in segments:
+            if segment.speech_samples < MIN_SPEECH_SAMPLES:
+                continue
+            for chunk in self.transcribe_buffer(segment.samples, segment.start_ms):
+                chunk.started_at_ms = segment.start_ms
+                chunk.ended_at_ms = segment.end_ms
+                chunk.audio = segment.samples
+                results.append(chunk)
         return results
 
     def feed_audio(self, samples: np.ndarray, base_time_ms: int) -> list[TranscriptChunk]:
         if samples.size == 0:
             return []
-        self._vad_buf = np.concatenate([self._vad_buf, samples.reshape(-1)])
-        while len(self._vad_buf) >= self.vad_window:
-            chunk = self._vad_buf[:self.vad_window]
-            self._vad_buf = self._vad_buf[self.vad_window:]
-            self.vad.accept_waveform(chunk)
-        return self._process_vad_queue(base_time_ms)
+        return self._transcribe_segments(self.segmenter.feed(samples, base_time_ms))
 
     def flush(self, base_time_ms: int) -> list[TranscriptChunk]:
-        if self._vad_buf.size > 0:
-            padding = max(0, self.vad_window - self._vad_buf.size % self.vad_window) % self.vad_window
-            padded = np.pad(self._vad_buf, (0, padding))
-            while padded.size > 0:
-                chunk = padded[:self.vad_window]
-                padded = padded[self.vad_window:]
-                self.vad.accept_waveform(chunk)
-            self._vad_buf = np.zeros(0, dtype=np.float32)
-        silence_windows = int(math.ceil(0.35 * SAMPLE_RATE / self.vad_window))
-        for _ in range(max(1, silence_windows)):
-            self.vad.accept_waveform(np.zeros(self.vad_window, dtype=np.float32))
-        return self._process_vad_queue(base_time_ms)
-
+        return self._transcribe_segments(self.segmenter.flush())
 
 
 class AppleSttTranscriber:
@@ -3925,6 +4504,7 @@ class SidecarApp:
         self.active = False
         self.thread: threading.Thread | None = None
         self.stop_event = threading.Event()
+        self.meeting_paused = False
         self.config: SessionConfig | None = None
         self.capture: AudioCapture | None = None
         self.transcriber: SenseVoiceTranscriber     | AppleSttTranscriber | None = None
@@ -3943,7 +4523,15 @@ class SidecarApp:
         self.meeting_turn_counter = 0
         self.meeting_last_turn_id = ""
         self.meeting_last_turn_source = ""
+        self.meeting_last_turn_speaker = ""
         self.meeting_last_turn_end_ms = 0
+        self.meeting_clusterers: dict[str, SpeakerClusterer] = {}
+        self.meeting_speaker_log: list[dict[str, Any]] = []  # one entry per emitted segment, for the end-of-meeting pass
+        self.meeting_last_embedding: np.ndarray | None = None
+        self.meeting_relabels: dict[str, dict[str, str]] = {}  # emitted segment id -> final speaker id, label and turn id
+        self.meeting_embedder: SpeakerEmbedder | None = None
+        self.meeting_embedder_path = ""
+        self.meeting_embedder_failed = False
         self.meeting_local_speaker_reference: list[float] | None = None
         self.meeting_match_stats = MeetingSpeakerMatchStats()
         self.meeting_audio_writers: dict[str, wave.Wave_write] = {}
@@ -4110,6 +4698,10 @@ class SidecarApp:
                 self.start_session(payload)
             elif command == "update_session":
                 self.update_session(payload)
+            elif command == "pause_session":
+                self.set_meeting_paused(True, payload)
+            elif command == "resume_session":
+                self.set_meeting_paused(False, payload)
             elif command == "stop_session":
                 self.stop_session()
             elif command == "ping":
@@ -4159,6 +4751,11 @@ class SidecarApp:
             meeting_local_speaker_verification_enabled=bool(payload.get("meetingLocalSpeakerVerificationEnabled", False)),
             meeting_local_speaker_profile_id=str(payload.get("meetingLocalSpeakerProfileId", "")),
             meeting_local_speaker_fingerprint=str(payload.get("meetingLocalSpeakerFingerprint", "")),
+            meeting_dictionary_text=str(payload.get("meetingDictionaryText", "") or ""),
+            meeting_diarization_enabled=bool(payload.get("meetingDiarizationEnabled", False)),
+            meeting_speaker_model_path=str(payload.get("meetingSpeakerModelPath", "") or ""),
+            meeting_diarization_threshold=float(payload.get("meetingDiarizationThreshold", MEETING_SPEAKER_THRESHOLD) or MEETING_SPEAKER_THRESHOLD),
+            meeting_expected_speakers=max(0, min(MEETING_SPEAKER_MAX_SPEAKERS, int(payload.get("meetingExpectedSpeakers") or 0))),
             meeting_notes_prompt=str(payload.get("meetingNotesPrompt", "")),
             meeting_save_transcript=bool(payload.get("meetingSaveTranscript", True)),
             meeting_transcript_directory=str(payload.get("meetingTranscriptDirectory", "")),
@@ -4178,7 +4775,17 @@ class SidecarApp:
             self.meeting_turn_counter = 0
             self.meeting_last_turn_id = ""
             self.meeting_last_turn_source = ""
+            self.meeting_last_turn_speaker = ""
             self.meeting_last_turn_end_ms = 0
+            self.meeting_clusterers = {}
+            self.meeting_speaker_log = []
+            self.meeting_last_embedding = None
+            self.meeting_relabels = {}
+            self.meeting_paused = False
+            trace_debug(
+                f"meeting diarization enabled={self.config.meeting_diarization_enabled} "
+                f"model={os.path.basename(self.config.meeting_speaker_model_path) or 'none'} "
+                f"threshold={self.config.meeting_diarization_threshold:.2f}")
             self.meeting_recent_system_chunks = []
             self.meeting_local_speaker_reference = parse_speaker_fingerprint(self.config.meeting_local_speaker_fingerprint)
             self.meeting_match_stats = MeetingSpeakerMatchStats()
@@ -4205,15 +4812,7 @@ class SidecarApp:
                     self.meeting_system_transcriber = get_streaming_transcriber(self.config, announce=False)
             else:
                 self.transcriber = get_streaming_transcriber(self.config)
-            if self.config.translate_model in {"disabled", "off", "none"}:
-                self.translator = None
-            else:
-                try:
-                    self.translator = AppleTranslationProvider(
-                        source_languages=["en", "zh-Hant", "zh-Hans"] if self.config.stt_model == "breeze-asr-25" else None)
-                except Exception as error:
-                    emit({"type": "error", "code": "translation_failed", "message": str(error), "recoverable": True})
-                    self.translator = None
+            self._sync_translator()
         except Exception as error:
             emit({"type": "error", "code": "session_start_failed", "message": str(error), "recoverable": True})
             self.active = False
@@ -4232,6 +4831,38 @@ class SidecarApp:
         self.thread.start()
         trace_debug(f"start_session exit session={self.config.session_id} mode={self.config.mode}")
 
+    def set_meeting_paused(self, paused: bool, payload: dict[str, Any] | None = None) -> None:
+        """Stop or resume listening while the meeting stays open. Audio keeps being read but is replaced by silence, so the
+        recognizers and the recording keep a real timeline and any speech in progress is closed by the silence."""
+        config = self.config
+        if not self.active or config is None or config.mode != "meeting":
+            return
+        if paused and any(isinstance(item, AppleSttTranscriber) for item in (self.meeting_mic_transcriber, self.meeting_system_transcriber)):
+            emit({"type": "error", "code": "meeting_pause_unsupported", "message": "SFSpeechRecognizer 不支援停止收音。", "recoverable": True})
+            return
+        if self.meeting_paused == paused:
+            return
+        self.meeting_paused = paused
+        trace_debug(f"meeting {'paused' if paused else 'resumed'} session={config.session_id}")
+        emit({"type": "session_state", "mode": "meeting", "sessionId": config.session_id,
+              "state": "paused" if paused else "streaming", "detail": "Listening stopped" if paused else "Listening resumed"})
+
+    def _sync_translator(self) -> None:
+        """Make the translator match config.translate_model; called at start and whenever the setting changes mid-session."""
+        if self.config is None:
+            return
+        if self.config.translate_model in {"disabled", "off", "none"}:
+            self.translator = None
+            return
+        if self.translator is not None:
+            return
+        try:
+            self.translator = AppleTranslationProvider(
+                source_languages=["en", "zh-Hant", "zh-Hans"] if self.config.stt_model == "breeze-asr-25" else None)
+        except Exception as error:
+            emit({"type": "error", "code": "translation_failed", "message": str(error), "recoverable": True})
+            self.translator = None
+
     def update_session(self, payload: dict[str, Any]) -> None:
         if not self.active or self.config is None:
             return
@@ -4244,6 +4875,7 @@ class SidecarApp:
             self.config.target_lang = str(payload.get("targetLang", self.config.target_lang))
         if "translateModel" in payload:
             self.config.translate_model = str(payload.get("translateModel", self.config.translate_model))
+            self._sync_translator()
         if "meetingSpeakerLabelsEnabled" in payload:
             self.config.meeting_speaker_labels_enabled = bool(payload.get("meetingSpeakerLabelsEnabled"))
         if "partialStableMs" in payload:
@@ -4275,7 +4907,7 @@ class SidecarApp:
             "type": "session_state",
             "mode": self.config.mode,
             "sessionId": self.config.session_id,
-            "state": "streaming",
+            "state": "paused" if self.meeting_paused else "streaming",
             "detail": "Session settings updated",
         })
 
@@ -4452,6 +5084,7 @@ class SidecarApp:
         self.meeting_mic_transcriber = None
         self.meeting_system_transcriber = None
         self._close_meeting_audio_writers()
+        self._finalize_meeting_speakers()
 
         if self.active:
             self.active = False
@@ -4459,6 +5092,70 @@ class SidecarApp:
         
         emit({"type": "session_stopped_ack"})
         trace_debug(f"stop_session exit session={self.config.session_id if self.config else 'none'}")
+
+    def _finalize_meeting_speakers(self) -> None:
+        """After the meeting: cluster each source's clips again with everything in view and tell the app the final labels."""
+        config = self.config
+        log = self.meeting_speaker_log
+        if config is None or getattr(config, "mode", "meeting") != "meeting" or not log or not getattr(config, "meeting_diarization_enabled", False):
+            return
+        try:
+            expected = int(getattr(config, "meeting_expected_speakers", 0) or 0)
+            threshold = float(getattr(config, "meeting_diarization_threshold", MEETING_SPEAKER_THRESHOLD))
+            final_index: dict[str, tuple[int, int]] = {}  # segment id -> (speaker id number, rank by first appearance)
+            for source in sorted({item["source"] for item in log}):
+                items = sorted((item for item in log if item["source"] == source), key=lambda item: item["start_ms"])
+                steps: list[str] = []
+                final = recluster_meeting_speakers([(item["vector"], item["seconds"]) for item in items], threshold, expected, steps)
+                for step in steps:
+                    trace_debug(f"meeting recluster source={source} {step}")
+                numbered = stable_speaker_numbers([item["live_index"] for item in items], final, [item["seconds"] for item in items])
+                live_count = len({item["live_index"] for item in items})
+                trace_debug(f"meeting recluster source={source} clips={len(items)} live_speakers={live_count} final_speakers={len(set(numbered))}")
+                for item, number, rank in zip(items, numbered, final):
+                    final_index[item["segment_id"]] = (number, rank)
+            entries: list[dict[str, str]] = []
+            last_turn_id, last_source, last_speaker, last_end_ms, counter = "", "", "", 0, 0
+            for item in sorted(log, key=lambda item: item["start_ms"]):
+                speaker_id, speaker_label = self._build_meeting_label(item["source"])
+                number, rank = final_index.get(item["segment_id"], (0, 0))
+                # The id keeps the live number the voice already had (typed names hang on it); the label counts the final speakers.
+                if number > 0:
+                    speaker_id = f"{item['source']}-{number + 1}"
+                if rank > 0:
+                    speaker_label = f"{speaker_label} {rank + 1}"
+                if last_turn_id and last_source == item["source"] and last_speaker == speaker_id and item["start_ms"] - last_end_ms <= 1800:
+                    last_end_ms = max(last_end_ms, item["end_ms"])
+                else:
+                    counter += 1
+                    last_turn_id = f"turn-r{counter}"
+                    last_source, last_speaker, last_end_ms = item["source"], speaker_id, item["end_ms"]
+                entry = {"segmentId": item["segment_id"], "speakerId": speaker_id, "speakerLabel": speaker_label, "turnId": last_turn_id}
+                self.meeting_relabels[item["segment_id"]] = {key: entry[key] for key in ("speakerId", "speakerLabel", "turnId")}
+                entries.append(entry)
+            self._dump_meeting_speaker_vectors(final_index)
+            emit({"type": "meeting_speakers_relabeled", "mode": "meeting", "sessionId": config.session_id, "entries": entries})
+        except Exception as error:
+            trace_debug(f"meeting recluster failed: {error}")
+
+    def _dump_meeting_speaker_vectors(self, final_index: dict[str, tuple[int, int]]) -> None:
+        """Opt-in (BICAPTION_DEBUG_SPEAKER_VECTORS=1, local .debug folder only): keep the voiceprints so the grouping can be replayed."""
+        if os.environ.get("BICAPTION_DEBUG_SPEAKER_VECTORS", "").strip() != "1" or not TRACE_PATH:
+            return
+        try:
+            out_dir = os.path.join(os.path.dirname(TRACE_PATH), "speaker-vectors")
+            os.makedirs(out_dir, exist_ok=True)
+            path = os.path.join(out_dir, f"{time.strftime('%Y%m%d-%H%M%S')}.json")
+            rows = [{
+                "segment": item["segment_id"], "source": item["source"], "startMs": item["start_ms"], "seconds": item["seconds"],
+                "live": item["live_index"], "final": final_index.get(item["segment_id"], (0, 0))[1],
+                "vector": None if item["vector"] is None else [round(float(v), 4) for v in item["vector"]],
+            } for item in self.meeting_speaker_log]
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(rows, handle)
+            trace_debug(f"meeting speaker vectors saved path={path}")
+        except Exception as error:
+            trace_debug(f"saving meeting speaker vectors failed: {error}")
 
     def _should_translate(self, chunk: TranscriptChunk) -> bool:
         if self.translator is None or self.config is None:
@@ -4655,8 +5352,68 @@ class SidecarApp:
             return "verified-local", self.config.meeting_local_speaker_profile_id, confidence
         return "unverified-local", self.config.meeting_local_speaker_profile_id, confidence
 
-    def _assign_meeting_turn_id(self, source: str, chunk: TranscriptChunk) -> str:
-        same_source = self.meeting_last_turn_source == source
+    def _meeting_speaker_embedder(self) -> SpeakerEmbedder | None:
+        """Loaded on first use. A model that cannot load turns the feature off for the session instead of breaking it."""
+        config = self.config
+        path = getattr(config, "meeting_speaker_model_path", "") if config is not None else ""
+        if not path or self.meeting_embedder_failed:
+            return None
+        if self.meeting_embedder is None or self.meeting_embedder_path != path:
+            try:
+                self.meeting_embedder = SpeakerEmbedder(path)
+                self.meeting_embedder_path = path
+            except Exception as error:
+                self.meeting_embedder_failed = True
+                trace_debug(f"meeting speaker embedder unavailable: {error}")
+                emit({
+                    "type": "error",
+                    "code": "meeting_speaker_model_unavailable",
+                    "message": "發言者區分的模型無法載入，這次會議只標示我方與遠端。",
+                    "recoverable": True,
+                })
+                return None
+        return self.meeting_embedder
+
+    def _meeting_speaker_index(self, source: str, chunk: TranscriptChunk) -> int:
+        """0-based speaker number inside this source; 0 when the feature is off or the clip is too short to tell."""
+        config = self.config
+        if config is None or not getattr(config, "meeting_diarization_enabled", False):
+            return 0
+        if source not in self.meeting_clusterers:
+            expected = int(getattr(config, "meeting_expected_speakers", 0) or 0)
+            self.meeting_clusterers[source] = SpeakerClusterer(
+                threshold=float(getattr(config, "meeting_diarization_threshold", MEETING_SPEAKER_THRESHOLD)),
+                max_speakers=expected if expected > 0 else MEETING_SPEAKER_MAX_SPEAKERS)
+        clusterer = self.meeting_clusterers[source]
+        self.meeting_last_embedding = None
+        audio = getattr(chunk, "audio", None)
+        samples = getattr(audio, "size", 0)
+        if audio is None or samples < MEETING_SPEAKER_SHORT_MIN_SAMPLES:
+            trace_debug(
+                f"meeting speaker source={source} too_short samples={samples} -> keep speaker {clusterer.last_index + 1}")
+            return clusterer.last_index
+        embedder = self._meeting_speaker_embedder()
+        if embedder is None:
+            return 0
+        try:
+            vector = embedder.embed(audio)
+            self.meeting_last_embedding = vector
+            short = samples < MEETING_SPEAKER_MIN_SAMPLES
+            before = clusterer.last_index
+            index = clusterer.assign_short(vector) if short else clusterer.assign(vector, samples / SAMPLE_RATE)
+            similarity = "first" if clusterer.last_similarity is None else f"{clusterer.last_similarity:.2f}"
+            trace_debug(
+                f"meeting speaker source={source} dur={samples / SAMPLE_RATE:.1f}s{' short' if short else ''} best_sim={similarity} "
+                f"threshold={clusterer.threshold:.2f} -> speaker {index + 1} of {len(clusterer.centroids)}"
+                f"{' (new)' if clusterer.last_created and clusterer.last_similarity is not None else ''}"
+                f"{' (switched)' if index != before and not clusterer.last_created else ''}")
+            return index
+        except Exception as error:
+            trace_debug(f"meeting speaker embedding failed: {error}")
+            return clusterer.last_index
+
+    def _assign_meeting_turn_id(self, source: str, chunk: TranscriptChunk, speaker_id: str = "") -> str:
+        same_source = self.meeting_last_turn_source == source and self.meeting_last_turn_speaker == (speaker_id or source)
         close_enough = (chunk.started_at_ms - self.meeting_last_turn_end_ms) <= 1800
         if self.meeting_last_turn_id and same_source and close_enough:
             self.meeting_last_turn_end_ms = max(self.meeting_last_turn_end_ms, chunk.ended_at_ms)
@@ -4665,6 +5422,7 @@ class SidecarApp:
         next_turn_id = f"turn-{self.meeting_turn_counter}"
         self.meeting_last_turn_id = next_turn_id
         self.meeting_last_turn_source = source
+        self.meeting_last_turn_speaker = speaker_id or source
         self.meeting_last_turn_end_ms = chunk.ended_at_ms
         return next_turn_id
 
@@ -4683,12 +5441,13 @@ class SidecarApp:
             source_text = self._convert_s2t(source_text)
         if translated_text and self.config is not None and self.config.target_lang.lower() in {"zh-tw", "zh-hant"}:
             translated_text = self._convert_s2t(translated_text)
+        relabel = self.meeting_relabels.get(emitted_segment_id)
         emit({
             "type": "meeting_caption",
             "segmentId": emitted_segment_id,
-            "turnId": meeting_chunk.turn_id,
-            "speakerId": meeting_chunk.speaker_id,
-            "speakerLabel": meeting_chunk.speaker_label if self.config and self.config.meeting_speaker_labels_enabled else "",
+            "turnId": relabel["turnId"] if relabel else meeting_chunk.turn_id,
+            "speakerId": relabel["speakerId"] if relabel else meeting_chunk.speaker_id,
+            "speakerLabel": (relabel["speakerLabel"] if relabel else meeting_chunk.speaker_label) if self.config and self.config.meeting_speaker_labels_enabled else "",
             "speakerKind": meeting_chunk.speaker_kind,
             "speakerProfileId": meeting_chunk.speaker_profile_id,
             "speakerMatchConfidence": meeting_chunk.speaker_match_confidence,
@@ -4701,9 +5460,42 @@ class SidecarApp:
             "tsEndMs": meeting_chunk.chunk.ended_at_ms,
         })
 
+    def _meeting_dictionary(self) -> list[DictationDictionaryEntry]:
+        """Parsed from the session's meeting dictionary and cached by its text."""
+        text = getattr(self.config, "meeting_dictionary_text", "") if self.config is not None else ""
+        if text != getattr(self, "_meeting_dictionary_source", None):
+            self._meeting_dictionary_source = text
+            self._meeting_dictionary_cache = meeting_dictionary_entries(text)
+        return self._meeting_dictionary_cache
+
+    def _correct_meeting_chunk(self, chunk: TranscriptChunk) -> TranscriptChunk:
+        """Apply the personal dictionary to meeting text. It runs after the Simplified-to-Traditional conversion because the
+        entries are written in Traditional Chinese, and before the echo check, translation, saving and insights."""
+        entries = self._meeting_dictionary()
+        if not entries or not chunk.source_text:
+            return chunk
+        text = chunk.source_text
+        if contains_cjk(text) and self.config is not None and (
+            self.config.source_lang.lower() in {"zh-tw", "zh-hant"}
+            or self.config.target_lang.lower() in {"zh-tw", "zh-hant"}
+            or prefers_traditional_chinese(self.config.source_lang, self.config.target_lang, chunk.detected_lang)
+        ):
+            text = self._convert_s2t(text)
+        corrected, matched = apply_dictation_dictionary(text, entries)
+        if not matched or not corrected:
+            return chunk
+        trace_debug(f"meeting dictionary corrections={matched}")
+        return dataclasses.replace(chunk, source_text=corrected)
+
     def _emit_chunk_from_source(self, chunk: TranscriptChunk, source: str, audio: np.ndarray | None = None) -> None:
+        # Both sources are corrected before the echo-duplicate check so microphone and system text stay comparable.
+        chunk = self._correct_meeting_chunk(chunk)
         speaker_id, speaker_label = self._build_meeting_label(source)
-        turn_id = self._assign_meeting_turn_id(source, chunk)
+        speaker_index = self._meeting_speaker_index(source, chunk)
+        if speaker_index > 0:
+            speaker_id = f"{source}-{speaker_index + 1}"
+            speaker_label = f"{speaker_label} {speaker_index + 1}"
+        turn_id = self._assign_meeting_turn_id(source, chunk, speaker_id)
         speaker_kind = "remote-default"
         speaker_profile_id = ""
         speaker_match_confidence = 0.0
@@ -4728,6 +5520,17 @@ class SidecarApp:
             speaker_profile_id=speaker_profile_id,
             speaker_match_confidence=speaker_match_confidence,
         )
+        if self.config is not None and getattr(self.config, "meeting_diarization_enabled", False):
+            self.meeting_speaker_log.append({
+                "segment_id": make_meeting_segment_id(source, chunk.segment_id),
+                "source": source,
+                "start_ms": chunk.started_at_ms,
+                "end_ms": chunk.ended_at_ms,
+                # The clip's audio length is what the live pass judged by; the timestamps are only a fallback.
+                "seconds": (getattr(chunk.audio, "size", 0) / SAMPLE_RATE) if getattr(chunk.audio, "size", 0) else max(0.0, (chunk.ended_at_ms - chunk.started_at_ms) / 1000.0),
+                "vector": self.meeting_last_embedding,
+                "live_index": speaker_index,
+            })
         self._emit_meeting_chunk(meeting_chunk)
         if source == "system":
             self._record_recent_meeting_system_chunk(chunk)
@@ -4840,6 +5643,10 @@ class SidecarApp:
             incoming_system = self.capture.drain_output() if self.config.meeting_source_mode == "dual" else np.zeros(0, dtype=np.float32)
             if self.config.meeting_source_mode == "system-audio":
                 incoming_system = self.capture.drain_output() if getattr(self.capture, '_use_sck', False) else self.capture.drain_primary()
+
+            if self.meeting_paused:
+                incoming_mic = np.zeros_like(incoming_mic)
+                incoming_system = np.zeros_like(incoming_system)
 
             if self.config.meeting_source_mode == "dual":
                 self._append_dual_meeting_audio(incoming_mic, incoming_system)
@@ -5048,6 +5855,17 @@ def run_breeze_asr_transcribe(audio_path: str, source_lang: str | None, initial_
     except Exception as error:
         sys.stderr.write(f"BREEZE_TRANSCRIBE_FAILED: {error}\n")
         return 1
+
+
+def meeting_dictionary_entries(dictionary_text: str) -> list[DictationDictionaryEntry]:
+    """Personal dictionary entries usable on meeting text. One-character Chinese variants are dropped: without word
+    boundaries they would rewrite characters inside unrelated words."""
+    entries: list[DictationDictionaryEntry] = []
+    for entry in parse_dictation_dictionary(dictionary_text or ""):
+        variants = [variant for variant in entry.error_variants if len(variant) >= 2 or not contains_cjk(variant)]
+        if variants:
+            entries.append(DictationDictionaryEntry(canonical=entry.canonical, error_variants=variants, context_block=entry.context_block))
+    return entries
 
 
 def cli() -> int:

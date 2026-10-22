@@ -21,6 +21,13 @@ test('fresh installs start with the best-performing engines and polish for each 
     ['meetingSttModel', "'sensevoice'"],
     ['meetingSourceLang', "'auto'"],
     ['meetingTranslateModel', "'disabled'"],
+    ['meetingOverlayContent', "'both'"],
+    ['meetingApplyDictionary', 'true'],
+    ['meetingDiarizationEnabled', 'true'],
+    ['meetingOverlayEnabled', 'true'],
+    ['meetingSpeakerNames', '\\{\\}'],
+    ['meetingDiarizationThreshold', '0.6'],
+    ['meetingExpectedSpeakers', 'null'],
   ];
   for (const [key, value] of expected) {
     assert.match(defaults, new RegExp(`\\n  ${key}: ${value},`), key);

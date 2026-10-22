@@ -115,6 +115,21 @@ export function reduceMeetingEvent(state: MeetingViewState, event: SidecarEvent)
         }),
       };
     }
+    case 'meeting_speakers_relabeled': {
+      if (!state.activeSessionId || event.sessionId !== state.activeSessionId) {
+        return state;
+      }
+      const relabels = new Map(event.entries.map((entry) => [entry.segmentId, entry]));
+      return {
+        ...state,
+        entries: state.entries.map((entry) => {
+          const next = relabels.get(entry.id);
+          return next
+            ? { ...entry, speakerId: next.speakerId, speakerLabel: next.speakerLabel, turnId: next.turnId }
+            : entry;
+        }),
+      };
+    }
     case 'session_state':
       if (event.state === 'connecting') {
         return {

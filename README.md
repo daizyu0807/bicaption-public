@@ -31,8 +31,8 @@ macOS 14 以前也可以在 Finder 對 BiCaption 按右鍵選「打開」；macO
 ### 功能與模型
 
 - **雙語字幕**：擷取麥克風或系統音訊，在浮動視窗顯示原文與翻譯。「預覽字幕視窗」位於浮動視窗外觀設定。
-- **會議字幕**：保留原文與翻譯、區分音訊來源、複製或匯出逐字稿，並提供選用的會議筆記與報告功能。
-- **語音輸入**：按住快捷鍵說話，放開後辨識並複製或貼上文字；自動補標點與問號，可選擇個人詞庫與 Apple 智慧潤飾。貼上前會確認焦點與權限，選「貼到目前視窗」時貼完會還原原本的剪貼簿。
+- **會議字幕**：會議進行時開啟浮動字幕視窗（可選原文＋譯文或只顯示譯文），設定視窗另有「即時」與可搜尋的「紀錄」檢視；保留原文與翻譯、區分音訊來源，可複製或匯出 txt／Markdown／SRT／VTT；選用的發言者辨識（需下載約 27 MB 模型）能把同一來源裡不同的人標成「遠端」「遠端 2」…，可點名牌為每位命名，也可選填預計人數；會議結束時會用整場資料重新分組，讓標籤更一致；會議中可「停止收音」而不結束會議，也能中途開啟翻譯；會議洞察可針對最近一段或整場，並連回逐字稿原文。
+- **語音輸入**：按住快捷鍵說話，放開後辨識並複製或貼上文字；自動補標點與問號，可選擇個人詞庫與 Apple 智慧潤飾，輸出風格可選「忠實修正」（只修正辨識錯誤）或「潤飾整理」。貼上前會確認焦點與權限，選「貼到目前視窗」時貼完會還原原本的剪貼簿。
 - **Menubar 常駐**：關閉設定視窗後 App 會繼續執行。設定自動儲存；進行中的會議需以畫面上的套用操作更新設定。
 
 | 模型／功能 | 適用情境 | 準備方式 |
@@ -52,6 +52,20 @@ Apple 翻譯的 App 語言選項包含英文、繁體中文、日文與韓文。
 Apple 智慧潤飾需要支援 Apple 智慧功能的 macOS 26 以上環境，只負責補標點：「忠實修正」不改任何字，「潤飾整理」只刪除贅詞、重複與說錯後更正的部分；問號由規則補上，關閉潤飾時同樣適用。
 
 部分筆記／潤稿功能需另外設定選用模型或服務。本版不包含選用本地 LLM 潤稿 runtime。
+
+### 資料會去哪裡
+
+下表依程式碼中的網路連線整理。BiCaption 沒有自己的伺服器，也沒有帳號或遙測。
+
+| 項目 | 離開你的 Mac 的資料 | 對象 |
+| --- | --- | --- |
+| SenseVoice、Breeze、Qwen3-ASR | 無（模型下載完成後在本機辨識） | — |
+| SFSpeechRecognizer | BiCaption 不強制本機辨識，是否使用 Apple 伺服器由 macOS 依語言與系統決定 | Apple |
+| Apple 原生翻譯、Apple 智慧 | 無（本機執行） | — |
+| Groq Whisper／Groq 文字處理（選用，需自備 API key） | 錄音片段或辨識後的文字 | Groq |
+| 模型下載（含發言者辨識模型） | 只下載檔案，不上傳內容 | GitHub、Hugging Face |
+| 檢查更新 | 讀取公開 Release 資訊，不上傳內容 | GitHub |
+| 發言者辨識、匯出逐字稿、會議洞察 | 無（在本機執行；洞察使用 Apple 智慧） | — |
 
 ### 權限與語言包
 
@@ -95,8 +109,8 @@ On macOS 14 and earlier you can also right-click the app in Finder and choose **
 ### Features
 
 - **Bilingual captions**: microphone or system audio, with source text and translation in a floating overlay. Preview is under floating-window appearance.
-- **Meeting captions**: bilingual transcripts, source labels, copy/export, and optional notes/report workflows.
-- **Dictation**: hold a hotkey to record, release to transcribe, then copy or paste. Punctuation and question marks are added automatically; a personal vocabulary and Apple Intelligence polish are optional. Auto-paste checks focus and permissions first and, in paste-only mode, restores your previous clipboard.
+- **Meeting captions**: a floating caption window during the meeting (source + translation, or translation only), plus a live view and a searchable log in settings; bilingual transcripts with source labels, copy or export as txt/Markdown/SRT/VTT, optional speaker separation (a ~27 MB model download) that labels different voices inside one source as Remote / Remote 2 … (name each speaker, optionally give the expected head count, and the whole meeting is regrouped when it ends so labels stay consistent), pausing listening without ending the meeting, translation that can be turned on mid-meeting, and meeting insights for the recent stretch or the whole meeting that link back to the transcript.
+- **Dictation**: hold a hotkey to record, release to transcribe, then copy or paste. Punctuation and question marks are added automatically; a personal vocabulary and Apple Intelligence polish are optional, and the output style can be "faithful" (fix recognition errors only) or "polished". Auto-paste checks focus and permissions first and, in paste-only mode, restores your previous clipboard.
 - **Menu Bar mode**: closing settings keeps the app running in the menu bar. Settings save automatically.
 - **Recognition**: SFSpeechRecognizer, SenseVoice, Breeze ASR 25 (including the lightweight GGUF build, the default dictation engine for new installs), experimental Qwen3-ASR for dictation, and optional Groq Whisper. Local models require an in-app download; Groq requires your own API key.
 - **Translation**: Apple on-device translation, with English, Traditional Chinese, Japanese, and Korean app options. Download language packs first; no translation API key is needed.
@@ -104,6 +118,20 @@ On macOS 14 and earlier you can also right-click the app in Finder and choose **
 Defaults for new installs: dictation uses the Breeze lightweight engine with Apple polish, bilingual captions use SFSpeechRecognizer with Apple translation, and meeting captions use SenseVoice. If neither Breeze nor SenseVoice is installed, dictation falls back to SFSpeechRecognizer. Existing settings are left untouched. Apple polish needs macOS 26+ with Apple Intelligence available and only adds punctuation: faithful mode never changes a word, and polished mode only removes fillers, repeats and retracted self-corrections. Question marks are added by rule, with or without polish.
 
 Breeze supports Chinese/English code-switching through segmented recognition. Output timing depends on segment length and hardware. The free Google translation endpoint, experimental SpeechAnalyzer, and Gemini Live options have been removed. The default package does not include the optional local LLM polishing runtime.
+
+### Where your data goes
+
+Derived from the network calls in the code. BiCaption has no servers of its own, and no accounts or telemetry.
+
+| Feature | Data that leaves your Mac | Recipient |
+| --- | --- | --- |
+| SenseVoice, Breeze, Qwen3-ASR | None (recognition runs locally once the model is downloaded) | — |
+| SFSpeechRecognizer | BiCaption does not force on-device recognition; macOS decides whether Apple servers are used, by language and system | Apple |
+| Apple on-device translation, Apple Intelligence | None (runs locally) | — |
+| Groq Whisper / Groq text processing (optional, your own API key) | Audio clips or recognized text | Groq |
+| Model downloads (including the speaker model) | Files are downloaded; no content is uploaded | GitHub, Hugging Face |
+| Update check | Reads public Release info; nothing is uploaded | GitHub |
+| Speaker separation, transcript export, meeting insights | None (run locally; insights use Apple Intelligence) | — |
 
 ### Permissions and updates
 

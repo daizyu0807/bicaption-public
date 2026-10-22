@@ -1,7 +1,8 @@
 import { shouldRenderSubtitleOverlay, getSubtitlePreview, type OverlayMode } from './overlay-preview.js';
 import { createSettingsSaveQueue, type SettingsSaveQueue, type SettingsSaveStatus } from './settings-save-queue.js';
-import { buildDictationVocabularyFields } from '../electron/dictation-session-fields.js';
+import { buildDictationVocabularyFields, buildMeetingDictionaryField } from '../electron/dictation-session-fields.js';
 import { SetupPanel } from './SetupPanel.js';
+import { DictationCorrectionCard } from './DictationCorrectionCard.js';
 import { startTransition, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   AppSettings,
@@ -21,7 +22,13 @@ import { getDictationProgress, initialDictationViewState, reduceDictationEvent, 
 import { pickPreferredInputDevice, resolveDictationDeviceId, SYSTEM_DEFAULT_DEVICE_ID } from './device-preferences.js';
 import { getDictationHotkeyLabel, isModifierOnlyHotkey, validateDictationHotkey } from './dictation-hotkey.js';
 import { initialMeetingViewState, reduceMeetingEvent } from './meeting-state.js';
-import { buildMeetingTurns } from './meeting-turns.js';
+import { buildMeetingTurns, turnLines } from './meeting-turns.js';
+import { buildMeetingOverlayRows } from './meeting-overlay.js';
+import { formatMeetingTimestamp, getMeetingSpeakerLabel } from './meeting-format.js';
+import { withSpeakerName } from '../electron/speaker-names.js';
+import { MAX_EXPECTED_SPEAKERS, normalizeExpectedSpeakers } from '../electron/expected-speakers.js';
+import { MeetingTranscriptCard } from './MeetingTranscriptCard.js';
+import { buildMeetingExport, type MeetingExportFormat } from './meeting-export.js';
 import {
   getDefaultSubtitleTargetLang,
   isTranslationEnabled,
@@ -119,20 +126,34 @@ function useDictationBar(stageName: string | undefined, polishEnabled: boolean, 
   return state;
 }
 
-function OverlayView({
+export function OverlayView({
   viewState,
+  meetingViewState,
   dictationState,
   settings,
   overlayMode,
 }: {
   viewState: ReturnType<typeof useCaptionState>;
+  meetingViewState: ReturnType<typeof useMeetingState>;
   dictationState: ReturnType<typeof useDictationState>;
   settings: AppSettings;
   overlayMode: OverlayMode;
 }) {
   const overlayStyle = applySettingsOverlayStyle(settings);
-  const hasVisibleCaptions = viewState.captions.length > 0 || Boolean(viewState.partial);
-  const shouldShowShell = shouldRenderSubtitleOverlay(overlayMode, viewState.sessionState, hasVisibleCaptions)
+  const isMeetingOverlay = overlayMode === 'meeting';
+  const meetingRows = useMemo(() => (isMeetingOverlay
+    ? buildMeetingOverlayRows(meetingViewState.entries, meetingViewState.partial, {
+      content: settings.meetingOverlayContent,
+      translationEnabled: isMeetingTranslationEnabled(settings),
+      speakerLabelFor: (record) => (settings.meetingSpeakerLabelsEnabled
+        ? getMeetingSpeakerLabel(settings, record.speakerKind, record.source, record.speakerLabel, record.speakerId)
+        : ''),
+    })
+    : []), [isMeetingOverlay, meetingViewState.entries, meetingViewState.partial, settings]);
+  const hasVisibleCaptions = isMeetingOverlay
+    ? meetingRows.length > 0
+    : viewState.captions.length > 0 || Boolean(viewState.partial);
+  const shouldShowShell = shouldRenderSubtitleOverlay(overlayMode, isMeetingOverlay ? meetingViewState.sessionState : viewState.sessionState, hasVisibleCaptions)
     || overlayMode === 'dictation';
   const translationEnabled = isTranslationEnabled(settings);
   const stackRef = useRef<HTMLElement | null>(null);
@@ -203,7 +224,7 @@ function OverlayView({
     }
     overlayAutoScrollIgnoreUntil.current = Date.now() + 120;
     stackRef.current.scrollTop = stackRef.current.scrollHeight;
-  }, [isFollowingLatest, viewState.captions, viewState.partial]);
+  }, [isFollowingLatest, viewState.captions, viewState.partial, meetingRows]);
 
   useEffect(() => {
     function onMouseMove(e: MouseEvent) {
@@ -367,7 +388,7 @@ function OverlayView({
             <span aria-hidden="true">×</span>
           </button>
         </div>
-        <span className="overlay-title">{isDictationOverlayMode ? '語音輸入' : isPreview ? '字幕預覽' : 'BiCaption'}</span>
+        <span className="overlay-title">{isDictationOverlayMode ? '語音輸入' : isPreview ? '字幕預覽' : isMeetingOverlay ? 'BiCaption・會議字幕' : 'BiCaption'}</span>
         {!isDictationOverlayMode && !isFollowingLatest ? (
           <button className="overlay-follow-button no-drag" onClick={scrollOverlayToLatest}>
             回到最新
@@ -377,7 +398,19 @@ function OverlayView({
         )}
       </header>
       <section className={`overlay-body${isDictationOverlayMode ? ' overlay-body-prompt-only' : ''}`} ref={stackRef}>
-          {!isDictationOverlayMode && !isPreview ? viewState.captions.map((caption) => (
+          {isMeetingOverlay ? meetingRows.map((row) => (
+            <div key={row.id} className={`caption-pair meeting-overlay-row no-drag${row.partial ? ' meeting-overlay-row-partial' : ''}`}>
+              {row.speakerLabel && row.showSpeaker ? (
+                <span className={row.source === 'system' ? 'meeting-overlay-speaker meeting-overlay-speaker-remote' : 'meeting-overlay-speaker'}>
+                  {row.speakerLabel}
+                </span>
+              ) : null}
+              {row.showSource ? <p className={`caption-line${row.partial ? ' caption-partial' : ''}`}>{row.sourceText}</p> : null}
+              {row.translatedText ? <p className="caption-line caption-translation">{row.translatedText}</p> : null}
+              {row.pendingTranslation ? <p className="caption-line caption-hint">翻譯中…</p> : null}
+            </div>
+          )) : null}
+          {!isMeetingOverlay && !isDictationOverlayMode && !isPreview ? viewState.captions.map((caption) => (
             <div key={caption.segmentId} className="caption-pair no-drag">
               <p className="caption-line">{caption.sourceText}</p>
               {translationEnabled && caption.translatedText ? (
@@ -385,10 +418,10 @@ function OverlayView({
               ) : null}
             </div>
           )) : null}
-          {!isDictationOverlayMode && !isPreview && viewState.partial ? (
+          {!isMeetingOverlay && !isDictationOverlayMode && !isPreview && viewState.partial ? (
             <p className="caption-line caption-partial no-drag">{viewState.partial.sourceText}</p>
           ) : null}
-          {!isDictationOverlayMode && !isPreview && translationEnabled && viewState.translationError ? (
+          {!isMeetingOverlay && !isDictationOverlayMode && !isPreview && translationEnabled && viewState.translationError ? (
             <p className="caption-line caption-hint no-drag" role="status">{viewState.translationError}</p>
           ) : null}
           {isPreview && <div className="caption-pair no-drag">
@@ -396,7 +429,13 @@ function OverlayView({
             {translationEnabled && <p className="caption-line caption-translation">{preview.translatedText}</p>}
             <p className="caption-line caption-hint">預覽示例・未啟動收音</p>
           </div>}
-          {!isDictationOverlayMode && !isPreview && !hasVisibleCaptions ? (
+          {isMeetingOverlay && meetingViewState.sessionState === 'paused' ? (
+            <span className="meeting-overlay-paused no-drag" role="status">收音已停止</span>
+          ) : null}
+          {isMeetingOverlay && !hasVisibleCaptions ? (
+            <p className="caption-line caption-hint no-drag">正在聆聽會議…有人說話後字幕會顯示在這裡。</p>
+          ) : null}
+          {!isMeetingOverlay && !isDictationOverlayMode && !isPreview && !hasVisibleCaptions ? (
             <>
               <p className="caption-line caption-hint no-drag">Listening for speech...</p>
               <p className="caption-line caption-hint no-drag">Confirm input level is active, then captions appear here.</p>
@@ -475,6 +514,30 @@ function useDictationState() {
   return viewState;
 }
 
+function useOverlayVisible() {
+  const [visible, setVisible] = useState(false);
+
+  useEffect(() => {
+    if (!window.app) {
+      return undefined;
+    }
+    let active = true;
+    let receivedEvent = false;
+    const unsubscribe = window.app.subscribe('overlay:visible', (payload) => {
+      receivedEvent = true;
+      setVisible(payload.visible);
+    });
+    if (typeof window.app.getOverlayVisible === 'function') {
+      void window.app.getOverlayVisible().then((payload) => {
+        if (active && !receivedEvent) setVisible(payload.visible);
+      }).catch(() => {});
+    }
+    return () => { active = false; unsubscribe(); };
+  }, []);
+
+  return visible;
+}
+
 function useOverlayMode() {
   const [mode, setMode] = useState<OverlayMode>('hidden');
 
@@ -497,8 +560,18 @@ function useOverlayMode() {
   return mode;
 }
 
-function useMeetingState() {
+/**
+ * `clearOnEnd` is for the floating caption window: when the meeting ends it drops its captions so the next meeting starts
+ * clean, while the settings window keeps the finished transcript for copying and export.
+ */
+function useMeetingState(clearOnEnd = false) {
   const [viewState, setViewState] = useState(initialMeetingViewState);
+
+  useEffect(() => {
+    if (clearOnEnd && (viewState.sessionState === 'stopped' || viewState.sessionState === 'error')) {
+      setViewState((current) => ({ ...current, entries: [], partial: null }));
+    }
+  }, [clearOnEnd, viewState.sessionState]);
 
   useEffect(() => {
     if (!window.app) {
@@ -574,6 +647,10 @@ function buildSessionConfig(settings: AppSettings, mode: SessionMode = 'subtitle
     meetingSystemLabel: isMeeting ? settings.meetingSystemLabel : undefined,
     meetingNotesPrompt: isMeeting ? settings.meetingNotesPrompt : undefined,
     meetingSaveTranscript: isMeeting ? settings.meetingSaveTranscript : undefined,
+    meetingDictionaryText: isMeeting ? buildMeetingDictionaryField(settings) : undefined,
+    meetingDiarizationEnabled: isMeeting ? settings.meetingDiarizationEnabled : undefined,
+    meetingDiarizationThreshold: isMeeting ? settings.meetingDiarizationThreshold : undefined,
+    meetingExpectedSpeakers: isMeeting ? settings.meetingExpectedSpeakers : undefined,
     meetingTranscriptDirectory: isMeeting ? settings.meetingTranscriptDirectory : undefined,
   };
 }
@@ -581,7 +658,7 @@ function buildSessionConfig(settings: AppSettings, mode: SessionMode = 'subtitle
 function getDownloadLabel(progress: ModelDownloadProgress | null): string {
   if (!progress) return '下載模型';
   if (progress.stage === 'extracting') return '解壓縮中…';
-  const stageNames: Record<string, string> = { sensevoice: 'SenseVoice', 'apple-stt': 'SFSpeechRecognizer', vad: 'VAD' };
+  const stageNames: Record<string, string> = { sensevoice: 'SenseVoice', 'apple-stt': 'SFSpeechRecognizer', vad: 'VAD', speaker: '發言者辨識' };
   const name = stageNames[progress.stage] ?? progress.stage;
   if (progress.totalMB > 0) {
     return `下載 ${name}… ${progress.downloadedMB}/${progress.totalMB} MB (${progress.percent}%)`;
@@ -656,6 +733,13 @@ const MODEL_LIBRARY = [
     sizeLabel: '~1.0 GB',
     format: 'GGUF (Q4) / transcribe.cpp',
     description: '台灣中文與中英混說調校的本地聽寫引擎，測試中最準；記憶體約 1.4 GB，閒置 3 分鐘後釋放；放開後約 1 秒出字，輸出無標點。僅聽寫可用。',
+  },
+  {
+    key: 'speaker',
+    label: '發言者辨識（CAM++）',
+    sizeLabel: '~27 MB',
+    format: 'ONNX / sherpa-onnx',
+    description: '會議中分辨同一來源裡的不同人（我方、我方 2…）。選用；沒有下載時只標示我方與遠端。',
   },
   {
     key: 'vad',
@@ -820,6 +904,8 @@ function getTopStatusLabel(
     readyModelCount: number;
     totalModelCount: number;
     isDictationAutosaving: boolean;
+    /** What a missing permission stops in dictation: the hotkey itself, or only auto-paste. */
+    dictationBlocked?: 'hotkey' | 'paste' | null;
   },
 ) {
   switch (tab) {
@@ -829,6 +915,8 @@ function getTopStatusLabel(
     case 'meeting':
       return options.meetingModelsReady ? '會議模型就緒' : '會議模型未齊';
     case 'dictation':
+      if (options.dictationBlocked === 'hotkey') return '快捷鍵未授權';
+      if (options.dictationBlocked === 'paste') return '自動貼上未授權';
       return options.isDictationAutosaving ? '設定儲存中' : '語音輸入已待命';
     case 'models':
       return `${options.readyModelCount}/${options.totalModelCount} 模型就緒`;
@@ -870,6 +958,8 @@ function isModelReady(status: ModelStatus | null, key: (typeof MODEL_LIBRARY)[nu
       return status?.breezeGguf ?? false;
     case 'vad':
       return status?.vad ?? false;
+    case 'speaker':
+      return status?.speakerEmbedding ?? false;
     default:
       return false;
   }
@@ -898,34 +988,6 @@ function isSessionModelReady(status: ModelStatus | null, modelKey: string) {
   return modelKey === 'sensevoice'
     ? Boolean(modelReadyMap[modelKey] && (status?.vad ?? true))
     : Boolean(modelReadyMap[modelKey]);
-}
-
-function getMeetingSpeakerLabel(
-  settings: Pick<AppSettings, 'meetingMicrophoneLabel' | 'meetingSystemLabel'>,
-  speakerKind?: MeetingSpeakerKind,
-  source?: 'microphone' | 'system',
-  fallbackLabel?: string,
-) {
-  if (speakerKind === 'verified-local') {
-    return settings.meetingMicrophoneLabel || (fallbackLabel && fallbackLabel !== '我方' ? fallbackLabel : '') || '我方';
-  }
-  if (source === 'microphone') {
-    return settings.meetingMicrophoneLabel || fallbackLabel || '我方';
-  }
-  if (source === 'system') {
-    return settings.meetingSystemLabel || fallbackLabel || '遠端';
-  }
-  return fallbackLabel || '未標記';
-}
-
-function formatMeetingTimestamp(timestamp?: number) {
-  if (!timestamp) {
-    return '剛剛';
-  }
-  return new Date(timestamp).toLocaleTimeString('zh-TW', {
-    hour: '2-digit',
-    minute: '2-digit',
-  });
 }
 
 function formatMeetingInsightList(items: string[]) {
@@ -999,6 +1061,7 @@ function SettingsView({
   devices,
   viewState,
   meetingViewState,
+  meetingOverlayShown,
   modelStatus,
   onSave,
 }: {
@@ -1006,6 +1069,8 @@ function SettingsView({
   devices: Array<{ id: string; label: string; kind: string }>;
   viewState: ReturnType<typeof useCaptionState>;
   meetingViewState: ReturnType<typeof useMeetingState>;
+  /** The floating caption window is on screen showing the meeting. */
+  meetingOverlayShown: boolean;
   modelStatus: ModelStatus | null;
   onSave: (partial: Partial<AppSettings>) => Promise<void>;
 }) {
@@ -1044,6 +1109,7 @@ function SettingsView({
   const [inputMonitoringPermission, setInputMonitoringPermission] = useState<{ trusted: boolean; available: boolean; detail?: string } | null>(null);
   const [screenRecordingPermission, setScreenRecordingPermission] = useState<{ granted: boolean; detail?: string } | null>(null);
   const [hotkeyTestError, setHotkeyTestError] = useState<string | null>(null);
+  const [permissionTargetPaths, setPermissionTargetPaths] = useState<Awaited<ReturnType<typeof window.app.getPermissionTargets>> | null>(null);
   const [meetingActionError, setMeetingActionError] = useState<string | null>(null);
   const [meetingActionPending, setMeetingActionPending] = useState(false);
   const [meetingApplyNotice, setMeetingApplyNotice] = useState<string | null>(null);
@@ -1053,6 +1119,9 @@ function SettingsView({
   const [meetingCopilotInsights, setMeetingCopilotInsights] = useState<MeetingCopilotInsightsResult | null>(null);
   const [meetingCopilotError, setMeetingCopilotError] = useState<string | null>(null);
   const [isMeetingCopilotLoading, setIsMeetingCopilotLoading] = useState(false);
+  const [meetingJumpRequest, setMeetingJumpRequest] = useState<{ query: string; nonce: number } | null>(null);
+  // Only the newest insights request may write to the UI; a stale one finishing late would show the wrong meeting.
+  const meetingInsightsRequestId = useRef(0);
   const [dictationAutosaveError, setDictationAutosaveError] = useState<string | null>(null);
   const [isDictationAutosaving, setIsDictationAutosaving] = useState(false);
   const isSubtitleStreaming = viewState.sessionState === 'streaming' || viewState.sessionState === 'connecting';
@@ -1064,6 +1133,10 @@ function SettingsView({
   const accessibilityPermissionGranted = accessibilityPermission?.trusted === true;
   const inputMonitoringPermissionGranted = inputMonitoringPermission?.trusted === true;
   const needsDictationPermission = dictationPermissionSummary.missing.length > 0 || !accessibilityPermission || !inputMonitoringPermission;
+  useEffect(() => {
+    if (activeSettingsTab !== 'dictation' || !needsDictationPermission || permissionTargetPaths) return;
+    void window.app.getPermissionTargets().then(setPermissionTargetPaths).catch(() => undefined);
+  }, [activeSettingsTab, needsDictationPermission, permissionTargetPaths]);
   const showDictationPermissionCard = needsDictationPermission || dictationPermissionReadyToRestart;
   const appleIntelligenceEnabled = draft.dictationAppleIntelligenceEnabled;
   const [appleIntelligenceStatus, setAppleIntelligenceStatus] = useState<import('../electron/types.js').AppleIntelligenceReply | null>(null);
@@ -1131,11 +1204,11 @@ function SettingsView({
     };
   });
   const meetingTurns = useMemo(() => buildMeetingTurns(meetingViewState.entries), [meetingViewState.entries]);
-  const isMeetingStreaming = meetingViewState.sessionState === 'streaming' || meetingViewState.sessionState === 'connecting';
+  // A meeting is open from start to end; while paused it is open but not listening.
+  const isMeetingPaused = meetingViewState.sessionState === 'paused';
+  const isMeetingStreaming = meetingViewState.sessionState === 'streaming' || meetingViewState.sessionState === 'connecting' || isMeetingPaused;
+  const isMeetingConnecting = meetingViewState.sessionState === 'connecting';
   const hasMeetingTranscript = meetingViewState.entries.length > 0 || Boolean(meetingViewState.partial);
-  const meetingTranscriptRef = useRef<HTMLDivElement | null>(null);
-  const meetingTranscriptUserScrolledUp = useRef(false);
-  const lastMeetingTranscriptScrollTop = useRef(0);
   const activeTabMeta = SETTINGS_TAB_META[activeSettingsTab];
   const readyModelCount = subtitleModelEntries.filter((entry) => entry.ready).length;
   const topStatusLabel = getTopStatusLabel(activeSettingsTab, {
@@ -1144,6 +1217,9 @@ function SettingsView({
     readyModelCount,
     totalModelCount: subtitleModelEntries.length,
     isDictationAutosaving,
+    dictationBlocked: !accessibilityPermission || !inputMonitoringPermission ? null
+      : !inputMonitoringPermission.trusted ? 'hotkey'
+      : !accessibilityPermission.trusted ? 'paste' : null,
   });
   const sidebarStatuses = [
     {
@@ -1173,10 +1249,56 @@ function SettingsView({
     { key: 'permissions', label: '系統權限', english: SETTINGS_TAB_META.permissions.english, icon: SETTINGS_TAB_META.permissions.icon },
   ] as const;
   function resetMeetingWorkspace() {
+    meetingInsightsRequestId.current += 1;
+    setIsMeetingCopilotLoading(false);
     meetingViewState.clearEntries();
     setMeetingCopilotInsights(null);
     setMeetingCopilotError(null);
     setMeetingActionError(null);
+  }
+
+  async function handleMeetingStart() {
+    setMeetingActionPending(true); setMeetingActionError(null); setMeetingApplyNotice(null);
+    try {
+      const nextSettings = { ...draft };
+      await savePreferences();
+      await window.app.startSession(buildSessionConfig(nextSettings, 'meeting'));
+      meetingInsightsRequestId.current += 1; setIsMeetingCopilotLoading(false);
+      setMeetingCopilotInsights(null); setMeetingCopilotError(null);
+    } catch (error) { setMeetingActionError(error instanceof Error ? error.message : '開始會議失敗'); }
+    finally { setMeetingActionPending(false); }
+  }
+
+  async function handleMeetingPause() {
+    setMeetingActionPending(true); setMeetingActionError(null);
+    try { await window.app.pauseSession(); }
+    catch (error) { setMeetingActionError(error instanceof Error ? error.message : '停止收音失敗'); }
+    finally { setMeetingActionPending(false); }
+  }
+
+  async function handleMeetingResume() {
+    setMeetingActionPending(true); setMeetingActionError(null);
+    try { await window.app.resumeSession(); }
+    catch (error) { setMeetingActionError(error instanceof Error ? error.message : '繼續收音失敗'); }
+    finally { setMeetingActionPending(false); }
+  }
+
+  async function handleMeetingApply() {
+    setMeetingActionPending(true); setMeetingActionError(null); setMeetingApplyNotice(null);
+    try {
+      const nextSettings = { ...draft };
+      await savePreferences();
+      await window.app.updateSession({
+        mode: 'meeting',
+        sourceLang: nextSettings.meetingSourceLang,
+        targetLang: nextSettings.meetingTargetLang,
+        translateModel: nextSettings.meetingTranslateModel,
+        partialStableMs: nextSettings.meetingPartialStableMs,
+        meetingSpeakerLabelsEnabled: nextSettings.meetingSpeakerLabelsEnabled,
+      });
+      setMeetingApplyNotice('語言、翻譯、斷句與講者標籤已套用目前會議；收音與辨識模型於下次開始生效。');
+    } catch (error) { setMeetingActionError(error instanceof Error ? error.message : '套用會議設定失敗'); }
+    finally { setMeetingActionPending(false); }
   }
 
   async function handleMeetingEnd() {
@@ -1192,9 +1314,10 @@ function SettingsView({
   }
 
   function buildMeetingCopilotTranscript(includeTranslations = false) {
-    const finalLines = meetingTurns.map((turn) => {
-      const speakerLabel = getMeetingSpeakerLabel(draft, turn.speakerKind, turn.source, turn.speakerLabel);
-      return `[${formatMeetingTimestamp(turn.startedAtMs ?? turn.endedAtMs)}${turn.isFinal ? '' : ' / 未定稿'}] ${speakerLabel}: ${turn.sourceText}${includeTranslations && turn.translatedText ? `\n${turn.translatedText}` : ''}`;
+    // One line per recognized segment (not one per merged turn), so copies, exports and insights read as separate sentences.
+    const finalLines = meetingTurns.flatMap((turn) => {
+      const speakerLabel = getMeetingSpeakerLabel(draft, turn.speakerKind, turn.source, turn.speakerLabel, turn.speakerId);
+      return turnLines(turn).map((line) => `[${formatMeetingTimestamp(line.startedAtMs ?? turn.startedAtMs)}${turn.isFinal ? '' : ' / 未定稿'}] ${speakerLabel}: ${line.sourceText}${includeTranslations && line.translatedText ? `\n${line.translatedText}` : ''}`);
     });
     if (meetingViewState.partial?.sourceText) {
       const speakerLabel = getMeetingSpeakerLabel(
@@ -1202,30 +1325,47 @@ function SettingsView({
         meetingViewState.partial.speakerKind,
         meetingViewState.partial.source,
         meetingViewState.partial.speakerLabel,
+        meetingViewState.partial.speakerId,
       );
       finalLines.push(`[正在說話] ${speakerLabel}: ${meetingViewState.partial.sourceText}`);
     }
     return finalLines.join('\n').trim();
   }
 
-  async function handleGenerateMeetingCopilotInsights() {
+  function handleMeetingExport(format: MeetingExportFormat) {
+    const text = buildMeetingExport(format, meetingTurns, {
+      speakerLabelFor: (turn) => (draft.meetingSpeakerLabelsEnabled
+        ? getMeetingSpeakerLabel(draft, turn.speakerKind, turn.source, turn.speakerLabel, turn.speakerId)
+        : ''),
+      includeTranslation: meetingTranslationOn,
+      clockLabel: formatMeetingTimestamp,
+    });
+    const mime = format === 'md' ? 'text/markdown' : format === 'vtt' ? 'text/vtt' : 'text/plain';
+    const url = URL.createObjectURL(new Blob([text], { type: `${mime};charset=utf-8` }));
+    const link = document.createElement('a'); link.href = url; link.download = `meeting-transcript.${format}`;
+    link.click(); window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  async function handleGenerateMeetingCopilotInsights(scope: 'recent' | 'full' = 'recent') {
     const transcriptText = buildMeetingCopilotTranscript();
     if (!transcriptText) {
       setMeetingCopilotError('目前還沒有可分析的會議逐字稿。');
       return;
     }
+    const requestId = ++meetingInsightsRequestId.current;
     setIsMeetingCopilotLoading(true);
     setMeetingCopilotError(null);
     try {
       const result = await window.app.generateMeetingCopilotInsights({
         transcriptText,
         targetLang: draft.meetingTargetLang || 'zh-TW',
+        scope,
       });
-      setMeetingCopilotInsights(result);
+      if (requestId === meetingInsightsRequestId.current) setMeetingCopilotInsights(result);
     } catch (error) {
-      setMeetingCopilotError(error instanceof Error ? error.message : '產生會議洞察失敗。');
+      if (requestId === meetingInsightsRequestId.current) setMeetingCopilotError(error instanceof Error ? error.message : '產生會議洞察失敗。');
     } finally {
-      setIsMeetingCopilotLoading(false);
+      if (requestId === meetingInsightsRequestId.current) setIsMeetingCopilotLoading(false);
     }
   }
 
@@ -1286,38 +1426,6 @@ function SettingsView({
       delete document.body.dataset.theme;
     };
   }, [theme]);
-
-  useEffect(() => {
-    const refElement = meetingTranscriptRef.current;
-    if (!refElement) {
-      return;
-    }
-    const transcriptEl = refElement;
-    function isAtBottom() {
-      return transcriptEl.scrollHeight - transcriptEl.scrollTop - transcriptEl.clientHeight < 8;
-    }
-    function onScroll() {
-      const currentScrollTop = transcriptEl.scrollTop;
-      if (currentScrollTop < lastMeetingTranscriptScrollTop.current) {
-        meetingTranscriptUserScrolledUp.current = true;
-      } else if (isAtBottom()) {
-        meetingTranscriptUserScrolledUp.current = false;
-      }
-      lastMeetingTranscriptScrollTop.current = currentScrollTop;
-    }
-    lastMeetingTranscriptScrollTop.current = transcriptEl.scrollTop;
-    meetingTranscriptUserScrolledUp.current = !isAtBottom();
-    transcriptEl.addEventListener('scroll', onScroll);
-    return () => transcriptEl.removeEventListener('scroll', onScroll);
-  }, []);
-
-  useEffect(() => {
-    const el = meetingTranscriptRef.current;
-    if (!el || meetingTranscriptUserScrolledUp.current) {
-      return;
-    }
-    el.scrollTop = el.scrollHeight;
-  }, [meetingViewState.entries, meetingViewState.partial]);
 
   async function refreshDictationPermissions(options: { markRestartWhenGranted?: boolean } = {}) {
     const [accessibility, inputMonitoring] = await Promise.all([
@@ -1503,8 +1611,8 @@ function SettingsView({
             <p className="va-description">{activeTabMeta.description}</p>
           </div>
           <div className="va-header-actions">
-            <div className="va-top-pill">
-              <span className="va-top-pill-check" aria-hidden="true">✓</span>
+            <div className={activeSettingsTab === 'dictation' && (topStatusLabel === '快捷鍵未授權' || topStatusLabel === '自動貼上未授權') ? 'va-top-pill va-top-pill-warn' : 'va-top-pill'}>
+              <span className="va-top-pill-check" aria-hidden="true">{activeSettingsTab === 'dictation' && (topStatusLabel === '快捷鍵未授權' || topStatusLabel === '自動貼上未授權') ? '!' : '✓'}</span>
               <span>{topStatusLabel}</span>
             </div>
           </div>
@@ -1524,6 +1632,49 @@ function SettingsView({
         <div className={`va-content va-content-${activeSettingsTab}`} hidden={activeSettingsTab === 'permissions'}>
         {activeSettingsTab === 'dictation' && (
         <div className="va-grid-panel va-grid-panel-dictation">
+          {/* Without Input Monitoring the hotkey helper exits at once, so nothing happens when the key is held; say so here
+              instead of leaving the user to find a one-line hint further down. */}
+          {accessibilityPermission && inputMonitoringPermission && (!inputMonitoringPermission.trusted || !accessibilityPermission.trusted) ? (
+            <article className="va-card va-feature-card va-permission-banner" role="alert">
+              <div className="va-permission-banner-copy">
+                <strong>
+                  {!inputMonitoringPermission.trusted
+                    ? '快捷鍵目前不會觸發：缺少「輸入監控」權限'
+                    : '自動貼上目前不會生效：缺少「輔助使用」權限（快捷鍵仍可錄音，結果只會複製）'}
+                </strong>
+                <p>
+                  {!inputMonitoringPermission.trusted && !accessibilityPermission.trusted ? '同時缺少「輔助使用」，自動貼上也不會生效。' : ''}
+                  授權後切回 BiCaption 會自動重新檢查。
+                </p>
+                <p>
+                  <strong>設定裡看起來已開啟、這裡卻說沒授權？</strong>系統設定的清單只顯示名稱，這台電腦上不只一份同名的 Electron，開啟的可能是別份。請在清單裡按「−」移除同名項目，再把下面這份的確切路徑加進去（可用「在 Finder 顯示」拖進清單）：
+                </p>
+                <ul className="va-permission-targets">
+                  {permissionTargetPaths?.helper && !inputMonitoringPermission.trusted ? (
+                    <li>
+                      <span>輸入監控 → <code>{permissionTargetPaths.helper.path}</code></span>
+                      <button type="button" className="bc-btn" onClick={() => { void window.app.revealPermissionTarget('helper'); }}>在 Finder 顯示</button>
+                    </li>
+                  ) : null}
+                  {permissionTargetPaths?.app && !accessibilityPermission.trusted ? (
+                    <li>
+                      <span>輔助使用 → <code>{permissionTargetPaths.app.path}</code></span>
+                      <button type="button" className="bc-btn" onClick={() => { void window.app.revealPermissionTarget('app'); }}>在 Finder 顯示</button>
+                    </li>
+                  ) : null}
+                </ul>
+              </div>
+              <div className="va-permission-banner-actions">
+                {!inputMonitoringPermission.trusted ? (
+                  <button type="button" className="bc-btn bc-btn--primary" onClick={() => { void window.app.openInputMonitoringSettings(); }}>開啟輸入監控設定</button>
+                ) : null}
+                {!accessibilityPermission.trusted ? (
+                  <button type="button" className="bc-btn" onClick={() => { void window.app.openAccessibilitySettings(); }}>開啟輔助使用設定</button>
+                ) : null}
+                <button type="button" className="bc-btn" onClick={() => { void refreshDictationPermissions(); }}>重新檢查</button>
+              </div>
+            </article>
+          ) : null}
           <article className="va-card va-hero-card">
             <div className="va-dictation-hero-icon" aria-hidden="true"><AppGlyph name="mic" size={42} /></div>
             <div className="va-hero-copy">
@@ -1808,6 +1959,7 @@ function SettingsView({
               )}
             </div>
           </article>
+          <DictationCorrectionCard active={activeSettingsTab === 'dictation'} dictionaryEnabled={draft.dictationDictionaryEnabled} />
         </div>
         )}
 
@@ -2096,139 +2248,62 @@ function SettingsView({
 
         {activeSettingsTab === 'meeting' && (
           <div className="va-grid-panel va-grid-panel-meeting">
-            <article className="va-card va-card-feature">
-              <div className="bc-card-header">
-                <h3 className="bc-card-title">即時逐字稿</h3>
-                <p className="bc-card-hint">會議進行中時，每個人的發言會即時顯示於此。</p>
-              </div>
-              <div className="va-meeting-thread" ref={meetingTranscriptRef}>
-                {meetingTurns.length === 0 && !meetingViewState.partial ? (
-                  <p className="va-meeting-empty">開始會議字幕後，這裡會顯示每位講者的逐字稿與翻譯。</p>
-                ) : (
-                  <>
-                    {meetingTurns.map((turn) => {
-                      const speakerLabel = draft.meetingSpeakerLabelsEnabled
-                        ? getMeetingSpeakerLabel(draft, turn.speakerKind, turn.source, turn.speakerLabel)
-                        : '';
-                      const isRemote = turn.source === 'system';
-                      return (
-                        <article key={turn.id} className="va-meeting-turn">
-                          {speakerLabel ? (
-                            <span className={isRemote ? 'va-meeting-avatar va-meeting-avatar-remote' : 'va-meeting-avatar va-meeting-avatar-local'}>
-                              {speakerLabel.slice(0, 1)}
-                            </span>
-                          ) : null}
-                          <div className="va-meeting-turn-copy">
-                            {speakerLabel ? (
-                              <div className="va-meeting-turn-meta">
-                                <strong>{speakerLabel}</strong>
-                                <span>{formatMeetingTimestamp(turn.startedAtMs ?? turn.endedAtMs)}</span>
-                              </div>
-                            ) : null}
-                            <div className="va-meeting-turn-bubble">
-                              <p className="va-meeting-turn-source">{turn.sourceText}</p>
-                              {meetingTranslationOn && turn.translatedText ? (
-                                <p className="va-meeting-turn-translation">{turn.translatedText}</p>
-                              ) : null}
-                            </div>
-                          </div>
-                        </article>
-                      );
-                    })}
-                    {meetingViewState.partial ? (
-                      <article className="va-meeting-turn va-meeting-turn-partial">
-                        {draft.meetingSpeakerLabelsEnabled ? (
-                          <span className={meetingViewState.partial.source === 'system' ? 'va-meeting-avatar va-meeting-avatar-remote' : 'va-meeting-avatar va-meeting-avatar-local'}>
-                            {getMeetingSpeakerLabel(
-                              draft,
-                              meetingViewState.partial.speakerKind,
-                              meetingViewState.partial.source,
-                              meetingViewState.partial.speakerLabel,
-                            ).slice(0, 1)}
-                          </span>
-                        ) : null}
-                        <div className="va-meeting-turn-copy">
-                          {draft.meetingSpeakerLabelsEnabled ? (
-                            <div className="va-meeting-turn-meta">
-                              <strong>
-                                {getMeetingSpeakerLabel(
-                                  draft,
-                                  meetingViewState.partial.speakerKind,
-                                  meetingViewState.partial.source,
-                                  meetingViewState.partial.speakerLabel,
-                                )}
-                              </strong>
-                              <span>正在說話</span>
-                            </div>
-                          ) : null}
-                          <div className="va-meeting-turn-bubble va-meeting-turn-bubble-partial">
-                            <p className="va-meeting-turn-source">{meetingViewState.partial.sourceText}</p>
-                          </div>
-                        </div>
-                      </article>
-                    ) : null}
-                  </>
-                )}
-              </div>
-              <div className="va-meeting-feature-footer">
-                <div className="va-meeting-feature-status">
-                  <span className={isMeetingStreaming ? 'va-meeting-status-dot live' : 'va-meeting-status-dot'} aria-hidden="true" />
-                  <span>
-                    {meetingViewState.sessionState === 'streaming'
-                      ? '會議進行中'
-                      : meetingViewState.sessionState === 'connecting'
-                        ? '正在準備收音'
-                        : hasMeetingTranscript
-                          ? '會議已停止，逐字稿保留於此；可複製或匯出'
-                          : '尚未開始會議字幕'}
-                  </span>
-                </div>
-                <div className="va-meeting-feature-actions">
-                  <button className="button-secondary" disabled={!hasMeetingTranscript} onClick={async () => {
-                    try { await navigator.clipboard.writeText(buildMeetingCopilotTranscript(true)); setMeetingActionError(null); }
-                    catch { setMeetingActionError('複製失敗，請改用匯出逐字稿。'); }
-                  }}>複製</button>
-                  <button className="button-secondary" disabled={!hasMeetingTranscript} onClick={() => {
-                    const url = URL.createObjectURL(new Blob([buildMeetingCopilotTranscript(true)], { type: 'text/plain;charset=utf-8' }));
-                    const link = document.createElement('a'); link.href = url; link.download = 'meeting-transcript.txt';
-                    link.click(); window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-                  }}>匯出逐字稿</button>
-                  <button
-                    className="button-secondary"
-                    type="button"
-                    disabled={!hasMeetingTranscript || isMeetingStreaming || meetingActionPending}
-                    onClick={resetMeetingWorkspace}
-                  >
-                    清空
-                  </button>
-                  <button
-                    className="button-danger"
-                    type="button"
-                    disabled={!isMeetingStreaming || meetingActionPending}
-                    onClick={handleMeetingEnd}
-                  >
-                    {meetingActionPending ? '正在結束…' : '結束'}
-                  </button>
-                </div>
-              </div>
-              {meetingActionError && <p className="error-text" role="alert">{meetingActionError}</p>}
-              {meetingViewState.lastError && <p className="error-text" role="alert">{meetingViewState.lastError}</p>}
-            </article>
+            <MeetingTranscriptCard
+              settings={draft}
+              entries={meetingViewState.entries}
+              turns={meetingTurns}
+              partial={meetingViewState.partial}
+              translationOn={meetingTranslationOn}
+              sessionState={meetingViewState.sessionState}
+              isStreaming={isMeetingStreaming}
+              isPaused={isMeetingPaused}
+              hasTranscript={hasMeetingTranscript}
+              actionPending={meetingActionPending}
+              actionError={meetingActionError}
+              sessionError={meetingViewState.lastError}
+              onCopy={async () => {
+                try { await navigator.clipboard.writeText(buildMeetingCopilotTranscript(true)); setMeetingActionError(null); }
+                catch { setMeetingActionError('複製失敗，請改用匯出逐字稿。'); }
+              }}
+              onExport={handleMeetingExport}
+              onClear={resetMeetingWorkspace}
+              onRenameSpeaker={(speakerId, name) => setDraft({ ...draft, meetingSpeakerNames: withSpeakerName(draft.meetingSpeakerNames, speakerId, name) })}
+              overlayShown={meetingOverlayShown}
+              onToggleOverlay={() => { void (meetingOverlayShown ? window.app.hideOverlay() : window.app.showOverlay()).catch((error: unknown) => setMeetingActionError(error instanceof Error ? error.message : '無法切換字幕視窗')); }}
+              jumpRequest={meetingJumpRequest}
+            />
 
-            <article className="va-card va-card-bodyless va-meeting-copilot-card">
+            <article className="va-card va-card-bodyless va-meeting-copilot-card va-meeting-insights-card">
               <div className="bc-card-header">
                 <h3 className="bc-card-title">會議洞察</h3>
                 <p className="bc-card-hint">Apple 智慧在 Mac 上分析最近一段逐字稿。</p>
               </div>
               <div className="bc-card-body va-meeting-copilot-body">
-                <button
-                  className="button-secondary"
-                  type="button"
-                  disabled={!hasMeetingTranscript || isMeetingCopilotLoading}
-                  onClick={handleGenerateMeetingCopilotInsights}
-                >
-                  {isMeetingCopilotLoading ? '產生中' : '產生洞察'}
-                </button>
+                <div className="va-meeting-insight-actions">
+                  <button
+                    className="bc-btn"
+                    type="button"
+                    disabled={!hasMeetingTranscript || isMeetingCopilotLoading}
+                    onClick={() => handleGenerateMeetingCopilotInsights('recent')}
+                  >
+                    {isMeetingCopilotLoading ? '產生中' : '最近一段'}
+                  </button>
+                  <button
+                    className="bc-btn"
+                    type="button"
+                    disabled={!hasMeetingTranscript || isMeetingCopilotLoading}
+                    onClick={() => handleGenerateMeetingCopilotInsights('full')}
+                  >
+                    整場會議
+                  </button>
+                </div>
+                {meetingCopilotInsights?.coverage ? (
+                  <p className="model-hint">
+                    已分析 {meetingCopilotInsights.coverage.windows - meetingCopilotInsights.coverage.failedWindows} / {meetingCopilotInsights.coverage.windows} 段，
+                    約涵蓋 {Math.min(100, Math.round(meetingCopilotInsights.coverage.analyzedChars * 100 / Math.max(1, meetingCopilotInsights.coverage.totalChars)))}% 逐字稿
+                    {meetingCopilotInsights.partial ? '；部分步驟失敗，結果不完整' : ''}。
+                  </p>
+                ) : null}
                 {!hasMeetingTranscript ? (
                   <p className="model-hint">開始會議並累積逐字稿後即可產生。</p>
                 ) : null}
@@ -2247,250 +2322,389 @@ function SettingsView({
                     </ul>
                   </section>
                   <section className="va-meeting-insight-section">
-                    <h4>提醒</h4>
+                    <h4>待確認與提醒</h4>
+                    {meetingCopilotInsights?.remindersSkipped ? (
+                      <p className="model-hint">這段內容觸發模型的內容檢查，無法附上原文引用，所以{meetingCopilotInsights.reminders.length > 0 ? '部分' : '沒有'}待確認項目；摘要與議題不受影響。</p>
+                    ) : null}
                     <ul>
-                      {formatMeetingInsightList(meetingCopilotInsights?.reminders ?? []).map((item, index) => (
-                        <li key={`${index}-${item}`}>{item}</li>
-                      ))}
+                      {formatMeetingInsightList(meetingCopilotInsights?.reminders ?? []).map((item, index) => {
+                        const evidence = meetingCopilotInsights?.reminderEvidence?.[index];
+                        return (
+                          <li key={`${index}-${item}`}>
+                            {item}
+                            {evidence ? (
+                              <button
+                                type="button"
+                                className="va-meeting-evidence-link"
+                                onClick={() => setMeetingJumpRequest({ query: evidence, nonce: Date.now() })}
+                              >
+                                看原文
+                              </button>
+                            ) : null}
+                          </li>
+                        );
+                      })}
                     </ul>
                   </section>
                 </div>
               </div>
             </article>
 
-            <article className="va-card va-card-bodyless">
-              <div className="bc-card-header">
-                <h3 className="bc-card-title">收音模式</h3>
-                <p className="bc-card-hint">會議通常需要同時收本機與遠端聲音。</p>
-              </div>
-              <div className="bc-card-body">
-                <div className="va-choice-stack">
-                  {[
-                    { key: 'dual', title: '雙來源', sub: '麥克風 + 系統音訊 · 推薦', icon: 'dual' },
-                    { key: 'system-audio', title: '只收系統音訊', sub: '僅對方聲音', icon: 'waveform' },
-                    { key: 'microphone', title: '只收麥克風', sub: '僅本機聲音', icon: 'mic' },
-                  ].map((opt) => (
-                    <button
-                      key={opt.key}
-                      type="button"
-                      className={draft.meetingSourceMode === opt.key ? 'va-choice-card active' : 'va-choice-card'}
-                      onClick={() => setDraft({ ...draft, meetingSourceMode: opt.key as AppSettings['meetingSourceMode'] })}
-                    >
-                      <span className={draft.meetingSourceMode === opt.key ? 'va-choice-icon active' : 'va-choice-icon'}>
-                        <AppGlyph name={opt.icon as AppGlyphName} />
-                      </span>
-                      <div className="va-choice-copy">
-                        <strong>{opt.title}</strong>
-                        <span>{opt.sub}</span>
-                      </div>
-                      <span className={draft.meetingSourceMode === opt.key ? 'va-choice-check active' : 'va-choice-check'} aria-hidden="true">✓</span>
-                    </button>
-                  ))}
+            {/* Two columns that each stack to their own height, so a short card never stretches to match a tall neighbour.
+                Left: who and what is heard. Right: what is written down and where it goes. */}
+            <div className="va-meeting-settings-columns">
+              <div className="va-meeting-settings-column">
+              <article className="va-card va-card-bodyless">
+                <div className="bc-card-header">
+                  <h3 className="bc-card-title">收音來源</h3>
+                  <p className="bc-card-hint">選擇要收哪些聲音，以及使用的裝置。會議通常需要同時收本機與遠端聲音。</p>
                 </div>
-              </div>
-            </article>
-
-            <article className="va-card va-card-bodyless">
-              <div className="bc-card-header">
-                <h3 className="bc-card-title">發言者標籤</h3>
-                <p className="bc-card-hint">依來源自動加上我方與遠端標籤。</p>
-              </div>
-              <div className="bc-card-body">
-                <div className="va-row">
-                  <div className="va-row-copy">
-                    <strong>辨識發言者</strong>
-                    <p>依來源自動加上我方與遠端標籤。</p>
-                  </div>
-                  <label className="toggle-row subtitle-toggle-row">
-                    <input
-                      type="checkbox"
-                      checked={draft.meetingSpeakerLabelsEnabled}
-                      onChange={(event) => setDraft({ ...draft, meetingSpeakerLabelsEnabled: event.target.checked })}
-                    />
-                    <span className="sr-only">辨識發言者標籤</span>
-                  </label>
-                </div>
-                <div className="va-divider" />
-                <div className="va-row">
-                  <div className="va-row-copy"><strong>我方標籤</strong></div>
-                  <input
-                    type="text"
-                    value={draft.meetingMicrophoneLabel}
-                    onChange={(event) => setDraft({ ...draft, meetingMicrophoneLabel: event.target.value })}
-                    placeholder="我方"
-                  />
-                </div>
-                <div className="va-divider" />
-                <div className="va-row">
-                  <div className="va-row-copy"><strong>遠端標籤</strong></div>
-                  <input
-                    type="text"
-                    value={draft.meetingSystemLabel}
-                    onChange={(event) => setDraft({ ...draft, meetingSystemLabel: event.target.value })}
-                    placeholder="遠端"
-                  />
-                </div>
-              </div>
-            </article>
-
-            <article className="va-card va-card-bodyless">
-              <div className="bc-card-header">
-                <h3 className="bc-card-title">來源與語言</h3>
-                <p className="bc-card-hint">設定會議收音來源、語言與翻譯。</p>
-              </div>
-              <div className="bc-card-body">
-                <div className="va-row">
-                  <div className="va-row-copy"><strong>麥克風</strong></div>
-                  <select value={draft.meetingMicDeviceId} onChange={(event) => setDraft({ ...draft, meetingMicDeviceId: event.target.value })}>
-                    {inputDevices.map((device) => (
-                      <option key={device.id} value={device.id}>{device.label}</option>
+                <div className="bc-card-body">
+                  <div className="va-choice-stack">
+                    {[
+                      { key: 'dual', title: '雙來源', sub: '麥克風 + 系統音訊 · 推薦', icon: 'dual' },
+                      { key: 'system-audio', title: '只收系統音訊', sub: '僅對方聲音', icon: 'waveform' },
+                      { key: 'microphone', title: '只收麥克風', sub: '僅本機聲音', icon: 'mic' },
+                    ].map((opt) => (
+                      <button
+                        key={opt.key}
+                        type="button"
+                        className={draft.meetingSourceMode === opt.key ? 'va-choice-card active' : 'va-choice-card'}
+                        onClick={() => setDraft({ ...draft, meetingSourceMode: opt.key as AppSettings['meetingSourceMode'] })}
+                      >
+                        <span className={draft.meetingSourceMode === opt.key ? 'va-choice-icon active' : 'va-choice-icon'}>
+                          <AppGlyph name={opt.icon as AppGlyphName} />
+                        </span>
+                        <div className="va-choice-copy">
+                          <strong>{opt.title}</strong>
+                          <span>{opt.sub}</span>
+                        </div>
+                        <span className={draft.meetingSourceMode === opt.key ? 'va-choice-check active' : 'va-choice-check'} aria-hidden="true">✓</span>
+                      </button>
                     ))}
-                  </select>
-                </div>
-                <div className="va-divider" />
-                <div className="va-row">
-                  <div className="va-row-copy"><strong>系統音訊</strong></div>
-                  <select
-                    value={draft.meetingSystemAudioDeviceId}
-                    onChange={(event) => {
-                      const value = event.target.value;
-                      setDraft({ ...draft, meetingSystemAudioDeviceId: value });
-                      if (value === '__screencapturekit__') {
-                        window.app.checkScreenRecordingPermission().then(setScreenRecordingPermission).catch(() => {});
-                      }
-                    }}
-                  >
-                    <option value="__screencapturekit__">系統音訊（免切換）</option>
-                    <option value="">停用</option>
-                    {loopbackDevices.map((device) => (
-                      <option key={device.id} value={device.id}>{device.label}</option>
-                    ))}
-                  </select>
-                </div>
-                <div className="va-divider" />
-                <div className="va-row">
-                  <div className="va-row-copy"><strong>來源語言</strong></div>
-                  <select
-                    value={draft.meetingSourceLang}
-                    onChange={(event) => {
-                      const lang = event.target.value;
-                      setDraft({
-                        ...draft,
-                        meetingSourceLang: lang,
-                        meetingSttModel: resolveSttModelForSourceLang(lang, draft.meetingSttModel),
-                      });
-                    }}
-                  >
-                    <option value="auto">自動偵測</option>
-                    <option value="en">English</option>
-                    <option value="zh-TW">繁體中文</option>
-                    <option value="ja">日本語</option>
-                    <option value="ko">韓國語</option>
-                  </select>
-                </div>
-                <div className="va-divider" />
-                <div className="va-row">
-                  <div className="va-row-copy"><strong>目標語言</strong></div>
-                  <select
-                    value={draft.meetingTargetLang}
-                    onChange={(event) => setDraft({ ...draft, meetingTargetLang: event.target.value })}
-                    disabled={!meetingTranslationOn}
-                  >
-                    <option value="zh-TW">繁體中文</option>
-                    <option value="en">English</option>
-                    <option value="ja">日本語</option>
-                    <option value="ko">韓國語</option>
-                  </select>
-                </div>
-                <div className="va-divider" />
-                <div className="va-row">
-                  <div className="va-row-copy"><strong>啟用翻譯</strong></div>
-                  <label className="toggle-row subtitle-toggle-row">
-                    <input
-                      type="checkbox"
-                      checked={meetingTranslationOn}
-                      onChange={(event) => setDraft({
-                        ...draft,
-                        meetingTranslateModel: event.target.checked
-                          ? 'apple-translation'
-                          : 'disabled',
-                      })}
-                    />
-                    <span className="sr-only">啟用翻譯</span>
-                  </label>
-                </div>
-                {draft.meetingSystemAudioDeviceId === '__screencapturekit__' && screenRecordingPermission !== null && !screenRecordingPermission.granted ? (
-                  <div className="bc-inline-permission">
-                    <div className="bc-inline-permission-copy">
-                      <strong className="hotkey-permission-missing">螢幕錄製未授權</strong>
-                      <p className="model-hint">請從左側「系統權限」完成授權。</p>
-                    </div>
                   </div>
-                ) : null}
-              </div>
-            </article>
-
-            <article className="va-card va-card-bodyless">
-              <div className="bc-card-header">
-                <h3 className="bc-card-title">儲存與辨識引擎</h3>
-                <p className="bc-card-hint">控制逐字稿保存方式與辨識模型。</p>
-              </div>
-              <div className="bc-card-body">
-                <div className="va-row">
-                  <div className="va-row-copy"><strong>儲存會議逐字稿與錄音</strong></div>
-                  <label className="toggle-row subtitle-toggle-row">
-                    <input
-                      type="checkbox"
-                      checked={draft.meetingSaveTranscript}
-                      onChange={(event) => setDraft({ ...draft, meetingSaveTranscript: event.target.checked })}
-                    />
-                    <span className="sr-only">儲存會議逐字稿與錄音</span>
-                  </label>
-                </div>
-                {draft.meetingSaveTranscript ? (
-                  <>
-                    <div className="va-divider" />
-                    <div className="save-path-row bc-save-row">
-                      <span className="save-path-text">{draft.meetingTranscriptDirectory || '未設定'}</span>
-                      <button className="secondary" onClick={async () => {
-                        const dir = await window.app.chooseSaveDirectory();
-                        if (dir) {
-                          setDraft({ ...draft, meetingTranscriptDirectory: dir });
+                  <div className="va-divider" />
+                  <div className="va-row">
+                    <div className="va-row-copy"><strong>麥克風</strong></div>
+                    <select value={draft.meetingMicDeviceId} onChange={(event) => setDraft({ ...draft, meetingMicDeviceId: event.target.value })}>
+                      {inputDevices.map((device) => (
+                        <option key={device.id} value={device.id}>{device.label}</option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="va-divider" />
+                  <div className="va-row">
+                    <div className="va-row-copy"><strong>系統音訊</strong></div>
+                    <select
+                      value={draft.meetingSystemAudioDeviceId}
+                      onChange={(event) => {
+                        const value = event.target.value;
+                        setDraft({ ...draft, meetingSystemAudioDeviceId: value });
+                        if (value === '__screencapturekit__') {
+                          window.app.checkScreenRecordingPermission().then(setScreenRecordingPermission).catch(() => {});
                         }
-                      }}>選擇</button>
-                      {draft.meetingTranscriptDirectory ? (
-                        <button className="secondary" onClick={() => window.app.openSaveDirectory(draft.meetingTranscriptDirectory)}>開啟</button>
+                      }}
+                    >
+                      <option value="__screencapturekit__">系統音訊（免切換）</option>
+                      <option value="">停用</option>
+                      {loopbackDevices.map((device) => (
+                        <option key={device.id} value={device.id}>{device.label}</option>
+                      ))}
+                    </select>
+                  </div>
+                  {draft.meetingSystemAudioDeviceId === '__screencapturekit__' && screenRecordingPermission !== null && !screenRecordingPermission.granted ? (
+                    <div className="bc-inline-permission">
+                      <div className="bc-inline-permission-copy">
+                        <strong className="hotkey-permission-missing">螢幕錄製未授權</strong>
+                        <p className="model-hint">請從左側「系統權限」完成授權。</p>
+                      </div>
+                    </div>
+                  ) : null}
+                </div>
+              </article>
+
+              <article className="va-card va-card-bodyless">
+                <div className="bc-card-header">
+                  <h3 className="bc-card-title">發言者標籤</h3>
+                  <p className="bc-card-hint">為每段發言標示來源。</p>
+                </div>
+                <div className="bc-card-body">
+                  <div className="va-row">
+                    <div className="va-row-copy">
+                      <strong>辨識發言者</strong>
+                      <p>在字幕與紀錄標出「我方」與「遠端」；同一來源裡的其他人會自動編號，會議中點會議字幕卡片上的名牌就能替每個人改名。</p>
+                    </div>
+                    <label className="toggle-row subtitle-toggle-row">
+                      <input
+                        type="checkbox"
+                        checked={draft.meetingSpeakerLabelsEnabled}
+                        onChange={(event) => setDraft({ ...draft, meetingSpeakerLabelsEnabled: event.target.checked })}
+                      />
+                      <span className="sr-only">辨識發言者標籤</span>
+                    </label>
+                  </div>
+                  <div className="va-divider" />
+                  <div className="va-row">
+                    <div className="va-row-copy">
+                      <strong>區分不同的人</strong>
+                      <p>{localModelStatus?.speakerEmbedding
+                        ? '同一來源裡不同的人會標成「遠端」「遠端 2」…；下次開始會議時生效。'
+                        : '需要先下載發言者辨識模型（約 27 MB）；沒有模型時只標示我方與遠端。'}</p>
+                      {!localModelStatus?.speakerEmbedding ? (
+                        <button className="bc-btn" type="button" disabled={isDownloading} onClick={() => window.app.downloadModel('speaker')}>
+                          {isDownloading ? '下載中…' : '下載模型'}
+                        </button>
                       ) : null}
                     </div>
-                  </>
-                ) : null}
-                <div className="va-divider" />
-                <div className="va-row">
-                  <div className="va-row-copy">
-                    <strong>語音辨識引擎</strong>
-                    {draft.meetingSttModel === 'sensevoice' ? <p>SenseVoice 適合多人交替說話情境。</p> : null}
-                    {draft.meetingSttModel === 'breeze-asr-25' ? <p>Breeze 會在偵測到說話停頓後辨識該段，適合台灣中文與中英混說；不提供連續 partial 字幕。</p> : null}
+                    <label className="toggle-row subtitle-toggle-row">
+                      <input
+                        type="checkbox"
+                        checked={draft.meetingDiarizationEnabled}
+                        onChange={(event) => setDraft({ ...draft, meetingDiarizationEnabled: event.target.checked })}
+                      />
+                      <span className="sr-only">區分不同的人</span>
+                    </label>
                   </div>
-                  <select
-                    value={draft.meetingSttModel}
-                    onChange={(event) => {
-                      const nextModel = event.target.value;
-                      setDraft({
-                        ...draft,
-                        meetingSttModel: nextModel,
-                        meetingTranslateModel: draft.meetingTranslateModel,
-                      });
-                    }}
-                    disabled={isMeetingStreaming}
-                  >
-                    {meetingAsrOptions.map((option) => (
-                      <option key={option.key} value={option.key} disabled={option.disabled}>{option.label}（{option.note}）</option>
-                    ))}
-                  </select>
+                  {draft.meetingDiarizationEnabled ? (
+                    <>
+                      <div className="va-divider" />
+                      <div className="va-row">
+                        <div className="va-row-copy">
+                          <strong>區分靈敏度</strong>
+                          <p>高：容易把聲音接近的人分開，但同一人也可能被分成兩人；低：不容易分出新的人。下次開始會議時生效。</p>
+                        </div>
+                        <select
+                          value={draft.meetingDiarizationThreshold}
+                          onChange={(event) => setDraft({ ...draft, meetingDiarizationThreshold: Number(event.target.value) })}
+                        >
+                          <option value={0.45}>低</option>
+                          <option value={0.6}>中</option>
+                          <option value={0.72}>高</option>
+                        </select>
+                      </div>
+                      <div className="va-divider" />
+                      <div className="va-row">
+                        <div className="va-row-copy">
+                          <strong>預計人數（選填）</strong>
+                          <p>知道會議有幾個人時填寫，最多 8 人；留空由程式判斷。人數只當上限，會議結束時也會依此整場重新分組。</p>
+                        </div>
+                        <input
+                          type="number"
+                          min={1}
+                          max={MAX_EXPECTED_SPEAKERS}
+                          inputMode="numeric"
+                          value={draft.meetingExpectedSpeakers ?? ''}
+                          onChange={(event) => setDraft({ ...draft, meetingExpectedSpeakers: normalizeExpectedSpeakers(event.target.value) })}
+                          placeholder="自動"
+                          aria-label="預計人數"
+                        />
+                      </div>
+                    </>
+                  ) : null}
+                  <div className="va-divider" />
+                  <div className="va-row">
+                    <div className="va-row-copy"><strong>我方標籤</strong></div>
+                    <input
+                      type="text"
+                      value={draft.meetingMicrophoneLabel}
+                      onChange={(event) => setDraft({ ...draft, meetingMicrophoneLabel: event.target.value })}
+                      placeholder="我方"
+                    />
+                  </div>
+                  <div className="va-divider" />
+                  <div className="va-row">
+                    <div className="va-row-copy"><strong>遠端標籤</strong></div>
+                    <input
+                      type="text"
+                      value={draft.meetingSystemLabel}
+                      onChange={(event) => setDraft({ ...draft, meetingSystemLabel: event.target.value })}
+                      placeholder="遠端"
+                    />
+                  </div>
                 </div>
-
+              </article>
               </div>
-            </article>
+              <div className="va-meeting-settings-column">
+              <article className="va-card va-card-bodyless">
+                <div className="bc-card-header">
+                  <h3 className="bc-card-title">語言與辨識</h3>
+                  <p className="bc-card-hint">設定說話的語言、辨識引擎，以及專有名詞的修正。</p>
+                </div>
+                <div className="bc-card-body">
+                  <div className="va-row">
+                    <div className="va-row-copy"><strong>來源語言</strong></div>
+                    <select
+                      value={draft.meetingSourceLang}
+                      onChange={(event) => {
+                        const lang = event.target.value;
+                        setDraft({
+                          ...draft,
+                          meetingSourceLang: lang,
+                          meetingSttModel: resolveSttModelForSourceLang(lang, draft.meetingSttModel),
+                        });
+                      }}
+                    >
+                      <option value="auto">自動偵測</option>
+                      <option value="en">English</option>
+                      <option value="zh-TW">繁體中文</option>
+                      <option value="ja">日本語</option>
+                      <option value="ko">韓國語</option>
+                    </select>
+                  </div>
+                  <div className="va-divider" />
+                  <div className="va-row">
+                    <div className="va-row-copy">
+                      <strong>語音辨識引擎</strong>
+                      {draft.meetingSttModel === 'sensevoice' ? <p>SenseVoice 適合多人交替說話情境。</p> : null}
+                      {draft.meetingSttModel === 'breeze-asr-25' ? <p>Breeze 會在偵測到說話停頓後辨識該段，適合台灣中文與中英混說；不提供連續 partial 字幕。</p> : null}
+                    </div>
+                    <select
+                      value={draft.meetingSttModel}
+                      onChange={(event) => {
+                        const nextModel = event.target.value;
+                        setDraft({
+                          ...draft,
+                          meetingSttModel: nextModel,
+                          meetingTranslateModel: draft.meetingTranslateModel,
+                        });
+                      }}
+                      disabled={isMeetingStreaming}
+                    >
+                      {meetingAsrOptions.map((option) => (
+                        <option key={option.key} value={option.key} disabled={option.disabled}>{option.label}（{option.note}）</option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="va-divider" />
+                  <div className="va-row">
+                    <div className="va-row-copy">
+                      <strong>會議逐字稿套用個人詞庫</strong>
+                      <p>{draft.dictationDictionaryEnabled
+                        ? '用語音輸入的個人詞庫修正會議中的專有名詞；下次開始會議時生效。'
+                        : '個人詞庫目前在語音輸入設定中關閉，開啟後才會套用。'}</p>
+                    </div>
+                    <label className="toggle-row subtitle-toggle-row">
+                      <input
+                        type="checkbox"
+                        checked={draft.meetingApplyDictionary}
+                        onChange={(event) => setDraft({ ...draft, meetingApplyDictionary: event.target.checked })}
+                      />
+                      <span className="sr-only">會議逐字稿套用個人詞庫</span>
+                    </label>
+                  </div>
+                </div>
+              </article>
+
+              <article className="va-card va-card-bodyless">
+                <div className="bc-card-header">
+                  <h3 className="bc-card-title">即時字幕與翻譯</h3>
+                  <p className="bc-card-hint">會議進行時浮動字幕視窗與紀錄顯示的內容。</p>
+                </div>
+                <div className="bc-card-body">
+                  <div className="va-row">
+                    <div className="va-row-copy">
+                      <strong>會議開始時顯示字幕視窗</strong>
+                      <p>會議進行中可隨時在會議字幕卡片顯示或隱藏；關閉字幕視窗不會中斷會議，結束會議時字幕視窗會自動關閉並清空。</p>
+                    </div>
+                    <label className="toggle-row subtitle-toggle-row">
+                      <input
+                        type="checkbox"
+                        checked={draft.meetingOverlayEnabled}
+                        onChange={(event) => setDraft({ ...draft, meetingOverlayEnabled: event.target.checked })}
+                      />
+                      <span className="sr-only">會議開始時顯示字幕視窗</span>
+                    </label>
+                  </div>
+                  <div className="va-divider" />
+                  <div className="va-row">
+                    <div className="va-row-copy">
+                      <strong>啟用翻譯</strong>
+                      <p>字幕與紀錄會附上譯文。</p>
+                    </div>
+                    <label className="toggle-row subtitle-toggle-row">
+                      <input
+                        type="checkbox"
+                        checked={meetingTranslationOn}
+                        onChange={(event) => setDraft({
+                          ...draft,
+                          meetingTranslateModel: event.target.checked
+                            ? 'apple-translation'
+                            : 'disabled',
+                        })}
+                      />
+                      <span className="sr-only">啟用翻譯</span>
+                    </label>
+                  </div>
+                  <div className="va-divider" />
+                  <div className="va-row">
+                    <div className="va-row-copy"><strong>目標語言</strong></div>
+                    <select
+                      value={draft.meetingTargetLang}
+                      onChange={(event) => setDraft({ ...draft, meetingTargetLang: event.target.value })}
+                      disabled={!meetingTranslationOn}
+                    >
+                      <option value="zh-TW">繁體中文</option>
+                      <option value="en">English</option>
+                      <option value="ja">日本語</option>
+                      <option value="ko">韓國語</option>
+                    </select>
+                  </div>
+                  <div className="va-divider" />
+                  <div className="va-row">
+                    <div className="va-row-copy">
+                      <strong>即時字幕顯示</strong>
+                      <p>浮動字幕視窗每一行顯示的內容；只顯示譯文時，翻譯還沒回來的行先顯示原文。</p>
+                    </div>
+                    <select
+                      value={draft.meetingOverlayContent}
+                      onChange={(event) => setDraft({ ...draft, meetingOverlayContent: event.target.value === 'translation-only' ? 'translation-only' : 'both' })}
+                      disabled={!meetingTranslationOn}
+                    >
+                      <option value="both">原文＋譯文</option>
+                      <option value="translation-only">只顯示譯文</option>
+                    </select>
+                  </div>
+                </div>
+              </article>
+
+              <article className="va-card va-card-bodyless">
+                <div className="bc-card-header">
+                  <h3 className="bc-card-title">儲存</h3>
+                  <p className="bc-card-hint">決定是否保存逐字稿與錄音。</p>
+                </div>
+                <div className="bc-card-body">
+                  <div className="va-row">
+                    <div className="va-row-copy"><strong>儲存會議逐字稿與錄音</strong></div>
+                    <label className="toggle-row subtitle-toggle-row">
+                      <input
+                        type="checkbox"
+                        checked={draft.meetingSaveTranscript}
+                        onChange={(event) => setDraft({ ...draft, meetingSaveTranscript: event.target.checked })}
+                      />
+                      <span className="sr-only">儲存會議逐字稿與錄音</span>
+                    </label>
+                  </div>
+                  {draft.meetingSaveTranscript ? (
+                    <>
+                      <div className="va-divider" />
+                      <div className="save-path-row bc-save-row">
+                        <span className="save-path-text">{draft.meetingTranscriptDirectory || '未設定'}</span>
+                        <button className="bc-btn" type="button" onClick={async () => {
+                          const dir = await window.app.chooseSaveDirectory();
+                          if (dir) {
+                            setDraft({ ...draft, meetingTranscriptDirectory: dir });
+                          }
+                        }}>選擇</button>
+                        {draft.meetingTranscriptDirectory ? (
+                          <button className="bc-btn" type="button" onClick={() => window.app.openSaveDirectory(draft.meetingTranscriptDirectory)}>開啟</button>
+                        ) : null}
+                      </div>
+                    </>
+                  ) : null}
+                </div>
+              </article>
+              </div>
+            </div>
           </div>
         )}
 
@@ -2617,53 +2831,41 @@ function SettingsView({
           </>
         ) : activeSettingsTab === 'meeting' ? (
           <>
-            <button
-              className="button-secondary button-session-action"
-              disabled={!isMeetingStreaming || meetingActionPending}
-              onClick={handleMeetingEnd}
-            >
-              停止
-            </button>
-            <button
-              className="button-secondary button-session-action"
-              disabled={!isMeetingStreaming || meetingActionPending}
-              onClick={async () => {
-                setMeetingActionPending(true); setMeetingActionError(null); setMeetingApplyNotice(null);
-                try {
-                const nextSettings = { ...draft };
-                await savePreferences();
-                await window.app.updateSession({
-                  mode: 'meeting',
-                  sourceLang: nextSettings.meetingSourceLang,
-                  targetLang: nextSettings.meetingTargetLang,
-                  translateModel: nextSettings.meetingTranslateModel,
-                  partialStableMs: nextSettings.meetingPartialStableMs,
-                  meetingSpeakerLabelsEnabled: nextSettings.meetingSpeakerLabelsEnabled,
-                });
-                setMeetingApplyNotice('語言、翻譯、斷句與講者標籤已套用目前會議；收音與辨識模型於下次開始生效。');
-                } catch (error) { setMeetingActionError(error instanceof Error ? error.message : '套用會議設定失敗'); }
-                finally { setMeetingActionPending(false); }
-              }}
-            >
-              套用目前會議
-            </button>
-            <button
-              className="button-primary button-session-action"
-              disabled={!meetingModelsReady || isMeetingStreaming || meetingActionPending}
-              onClick={async () => {
-                setMeetingActionPending(true); setMeetingActionError(null); setMeetingApplyNotice(null);
-                try {
-                  const nextSettings = { ...draft };
-                  await savePreferences();
-                  await window.app.startSession(buildSessionConfig(nextSettings, 'meeting'));
-                  setMeetingCopilotInsights(null); setMeetingCopilotError(null);
-                } catch (error) { setMeetingActionError(error instanceof Error ? error.message : '開始會議失敗'); }
-                finally { setMeetingActionPending(false); }
-              }}
-            >
-              {!meetingModelsReady ? '需要下載模型' : meetingActionPending ? '處理中…' : '開始會議'}
-            </button>
             {meetingApplyNotice && <p className="model-hint" role="status">{meetingApplyNotice}</p>}
+            {isMeetingStreaming ? (
+              <>
+                {/* 停止收音 is independent of start/end: the meeting stays open, and 繼續收音 listens again. */}
+                <button
+                  className="bc-btn"
+                  disabled={meetingActionPending || isMeetingConnecting}
+                  onClick={isMeetingPaused ? handleMeetingResume : handleMeetingPause}
+                >
+                  {isMeetingPaused ? '繼續收音' : '停止收音'}
+                </button>
+                <button
+                  className="bc-btn"
+                  disabled={meetingActionPending}
+                  onClick={handleMeetingApply}
+                >
+                  套用目前會議
+                </button>
+                <button
+                  className="bc-btn bc-btn--danger"
+                  disabled={meetingActionPending}
+                  onClick={handleMeetingEnd}
+                >
+                  {meetingActionPending ? '處理中…' : '結束會議'}
+                </button>
+              </>
+            ) : (
+              <button
+                className="bc-btn bc-btn--primary"
+                disabled={!meetingModelsReady || meetingActionPending}
+                onClick={handleMeetingStart}
+              >
+                {!meetingModelsReady ? '需要下載模型' : meetingActionPending ? '處理中…' : '開始會議'}
+              </button>
+            )}
           </>
         ) : activeSettingsTab === 'dictation' ? (
           <>
@@ -2688,9 +2890,10 @@ export function App() {
   const [modelStatus, setModelStatus] = useState<ModelStatus | null>(null);
   const captionState = useCaptionState();
   const dictationState = useDictationState();
-  const meetingState = useMeetingState();
-  const overlayMode = useOverlayMode();
   const overlayRoute = isOverlayRoute();
+  const meetingState = useMeetingState(overlayRoute);
+  const overlayMode = useOverlayMode();
+  const overlayVisible = useOverlayVisible();
 
   useEffect(() => {
     document.body.classList.toggle('overlay-route', overlayRoute);
@@ -2752,8 +2955,8 @@ export function App() {
   }
 
   if (overlayRoute) {
-    return <OverlayView viewState={captionState} dictationState={dictationState} settings={settings} overlayMode={overlayMode} />;
+    return <OverlayView viewState={captionState} meetingViewState={meetingState} dictationState={dictationState} settings={settings} overlayMode={overlayMode} />;
   }
 
-  return <SettingsView settings={settings} devices={devices} viewState={captionState} meetingViewState={meetingState} modelStatus={modelStatus} onSave={onSave} />;
+  return <SettingsView settings={settings} devices={devices} viewState={captionState} meetingViewState={meetingState} meetingOverlayShown={overlayVisible && overlayMode === 'meeting'} modelStatus={modelStatus} onSave={onSave} />;
 }

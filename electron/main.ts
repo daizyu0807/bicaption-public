@@ -18,16 +18,18 @@ import { SidecarBridge } from './sidecar.js';
 import { SystemAudioCapture } from './system-audio-capture.js';
 import { NativeHotkeyBridge } from './native-hotkey.js';
 import { getActivateBehavior } from './activate-behavior.js';
+import { permissionTargets } from './permission-targets.js';
 import { getTrayImagePreferenceOrder } from './tray-strategy.js';
 import { shouldHideDockForTray, shouldKeepDockVisibleWithoutTray } from './tray-startup.js';
 import { loadSettings, saveSettings } from './settings.js';
-import { buildDictationVocabularyFields } from './dictation-session-fields.js';
+import { buildDictationVocabularyFields, buildMeetingDictionaryField } from './dictation-session-fields.js';
 import { applyQuestionMarks } from './dictation-punctuation.js';
 import { deliverDictationOutput, type PasteBlockReason } from './dictation-output.js';
-import { ModelDownloader } from './model-downloader.js';
-import { appendDictationLearningRecord, listDictationLearningRecords } from './dictation-learning.js';
-import { getAppleSttCommand, getAppleSttHelperAppPath, getDebugTracePath, getDictationLearningHistoryPath, getSidecarCommand, getGlobalHotkeyCommand, getManagedHuggingFaceHome, getModelDir, getSpawnCwd } from './paths.js';
-import type { AppSettings, CaptionConfig, DictationFinalEvent, DictationHotkeyBinding, DictationHotkeyEvent, DictationLearningRecord, DictationOutputAction, DictationOutputStatusEvent, MeetingCopilotInsightsRequest, MeetingCopilotInsightsResult, MeetingEnrollSpeakerRequest, MeetingEnrollSpeakerResult, MeetingNotesRequest, MeetingNotesResult, MeetingReportRequest, MeetingReportResult, ModelDownloadProgress, OverlayBounds, SessionMode, SidecarEvent } from './types.js';
+import { ModelDownloader, SPEAKER_MODEL_FILE } from './model-downloader.js';
+import { appendDictationLearningRecord, listDictationLearningRecords, setDictationLearningCorrectedText } from './dictation-learning.js';
+import { forgetCorrection, listCorrections, removeDictionaryRule, submitCorrection } from './dictation-corrections.js';
+import { getAppleSttCommand, getAppleSttHelperAppPath, getDebugTracePath, getDictationCorrectionsPath, getDictationLearningHistoryPath, getSidecarCommand, getGlobalHotkeyCommand, getManagedHuggingFaceHome, getModelDir, getSpawnCwd } from './paths.js';
+import type { AppSettings, CaptionConfig, DictationCorrectionOutcome, DictationCorrectionPair, DictationFinalEvent, DictationHotkeyBinding, DictationHotkeyEvent, DictationLearningRecord, DictationOutputAction, DictationOutputStatusEvent, MeetingCopilotInsightsRequest, MeetingCopilotInsightsResult, MeetingEnrollSpeakerRequest, MeetingEnrollSpeakerResult, MeetingNotesRequest, MeetingNotesResult, MeetingReportRequest, MeetingReportResult, ModelDownloadProgress, OverlayBounds, SessionMode, SidecarEvent } from './types.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const isDev = Boolean(process.env.VITE_DEV_SERVER_URL);
@@ -67,7 +69,7 @@ let pendingDictationCancel = false;
 let pendingDictationPasteTarget: FocusSnapshot | null = null;
 let dictationOverlayTarget: FocusSnapshot | null = null;
 let dictationOverlayHideTimeout: NodeJS.Timeout | null = null;
-let overlayMode: 'hidden' | 'subtitle' | 'dictation' | 'preview' = 'hidden';
+let overlayMode: 'hidden' | 'subtitle' | 'meeting' | 'dictation' | 'preview' = 'hidden';
 let subtitleOverlayBoundsCache: OverlayBounds | null = null;
 let dictationOverlayBoundsCache: OverlayBounds | null = null;
 let tray: Tray | null = null;
@@ -578,7 +580,7 @@ function sendToWindows(channel: string, payload: unknown) {
   }
 }
 
-function setOverlayMode(mode: 'hidden' | 'subtitle' | 'dictation' | 'preview') {
+function setOverlayMode(mode: 'hidden' | 'subtitle' | 'meeting' | 'dictation' | 'preview') {
   if (overlayMode === mode) {
     return;
   }
@@ -981,6 +983,10 @@ function buildSessionConfig(settings: AppSettings, mode: SessionMode): CaptionCo
     meetingSystemLabel: isMeeting ? settings.meetingSystemLabel : undefined,
     meetingNotesPrompt: isMeeting ? settings.meetingNotesPrompt : undefined,
     meetingSaveTranscript: isMeeting ? settings.meetingSaveTranscript : undefined,
+    meetingDictionaryText: isMeeting ? buildMeetingDictionaryField(settings) : undefined,
+    meetingDiarizationEnabled: isMeeting ? settings.meetingDiarizationEnabled : undefined,
+    meetingDiarizationThreshold: isMeeting ? settings.meetingDiarizationThreshold : undefined,
+    meetingExpectedSpeakers: isMeeting ? settings.meetingExpectedSpeakers : undefined,
     meetingTranscriptDirectory: isMeeting ? settings.meetingTranscriptDirectory : undefined,
   };
 }
@@ -1012,8 +1018,22 @@ function runMeetingLocalSpeakerEnrollment(request: MeetingEnrollSpeakerRequest):
   };
 }
 
+/** The speaker model path for a meeting, only when the feature is on and the file has been downloaded. */
+function resolveMeetingSpeakerModelPath(config: CaptionConfig) {
+  if (config.mode !== 'meeting' || !config.meetingDiarizationEnabled) return undefined;
+  const path = join(getModelDir(), SPEAKER_MODEL_FILE);
+  return existsSync(path) ? path : undefined;
+}
+
 async function prepareSession(config: CaptionConfig) {
-  overlaySuppressed = config.mode === 'subtitle' ? false : overlaySuppressed;
+  config.meetingSpeakerModelPath = resolveMeetingSpeakerModelPath(config);
+  // A meeting starts with the caption window as the user chose in settings; closing it later keeps the meeting running.
+  if (config.mode === 'subtitle') overlaySuppressed = false;
+  else if (config.mode === 'meeting') {
+    overlaySuppressed = !loadSettings().meetingOverlayEnabled;
+    // Speaker numbers mean different people in a new meeting, so the names given to the last one are dropped.
+    sendToWindows('settings:changed', saveSettings({ meetingSpeakerNames: {} } satisfies Partial<AppSettings>));
+  }
   if (config.mode === 'subtitle') {
     setOverlayMode('subtitle');
     initSaveFile();
@@ -1278,9 +1298,9 @@ function restartDictationHotkeyListener() {
   nativeHotkeyBridge.startListening(settings.dictationHotkey);
 }
 
-function setOverlayVisible(visible: boolean) {
+function setOverlayVisible(visible: boolean, mode: 'subtitle' | 'meeting' = 'subtitle') {
   if (visible) {
-    setOverlayMode('subtitle');
+    setOverlayMode(mode);
     if (overlaySuppressed) {
       return;
     }
@@ -1337,9 +1357,9 @@ function showDictationOverlay() {
 function hideDictationOverlayNow() {
   clearDictationOverlayHideTimeout();
   dictationOverlayTarget = null;
-  if (activeSessionMode === 'subtitle') {
+  if (activeSessionMode === 'subtitle' || (activeSessionMode === 'meeting' && !overlaySuppressed)) {
     restoreSubtitleOverlayBounds();
-    setOverlayMode('subtitle');
+    setOverlayMode(activeSessionMode === 'meeting' ? 'meeting' : 'subtitle');
     return;
   }
   setOverlayMode('hidden');
@@ -1521,6 +1541,11 @@ function createTray() {
   }
 }
 
+/** Tells the settings window whether the floating caption window is on screen, so its toggle shows the truth. */
+function notifyOverlayVisibility() {
+  sendToWindows('overlay:visible', { visible: Boolean(overlayWindow && !overlayWindow.isDestroyed() && overlayWindow.isVisible()) });
+}
+
 function createOverlayWindow() {
   const subtitleBounds = getDefaultSubtitleOverlayBounds();
   overlayWindow = new BrowserWindow({
@@ -1544,8 +1569,11 @@ function createOverlayWindow() {
   overlayWindow.hide();
   overlayWindow.on('move', persistOverlayBounds);
   overlayWindow.on('resize', persistOverlayBounds);
+  overlayWindow.on('show', notifyOverlayVisibility);
+  overlayWindow.on('hide', notifyOverlayVisibility);
   overlayWindow.on('closed', () => {
     overlayWindow = null;
+    sendToWindows('overlay:visible', { visible: false });
   });
   void overlayWindow.loadURL(`${rendererEntry}#overlay`);
 }
@@ -1587,8 +1615,13 @@ function bindBridge() {
     appendMeetingCaption(event);
     sendToWindows('sidecar:event', event);
   });
+  bridge.on('meeting_speakers_relabeled', forwardEvent);
   bridge.on('metrics', forwardEvent);
   bridge.on('session_state', (event: SidecarEvent) => {
+    if (event.type === 'session_state' && event.mode === 'meeting') {
+      // The overlay stays up while a meeting is paused so the transcript so far remains readable.
+      setOverlayVisible(event.state === 'streaming' || event.state === 'paused', 'meeting');
+    }
     if (event.type === 'session_state' && event.mode === 'subtitle') {
       if (event.state === 'streaming') {
         setOverlayVisible(true);
@@ -1657,7 +1690,7 @@ function bindBridge() {
         message: 'Breeze ASR 無法完成本次辨識，已切回 SFSpeechRecognizer；請再說一次。',
       };
     }
-    if (event.type === 'error' && event.mode === 'subtitle' && !event.recoverable) {
+    if (event.type === 'error' && (event.mode === 'subtitle' || event.mode === 'meeting') && !event.recoverable) {
       setOverlayVisible(false);
     }
     if (nextEvent.type === 'error' && !nextEvent.recoverable) {
@@ -2219,6 +2252,37 @@ app.whenReady().then(() => {
   ipcMain.handle('dictation-learning:list', () => {
     return listDictationLearningRecords(getDictationLearningHistoryPath()) as DictationLearningRecord[];
   });
+  ipcMain.handle('dictation-corrections:submit', (_event, recordId: string, correctedText: string): DictationCorrectionOutcome => {
+    const historyPath = getDictationLearningHistoryPath();
+    const settings = loadSettings();
+    const outcome: DictationCorrectionOutcome = { pairs: [], promoted: [], skipped: [], dictionaryEnabled: settings.dictationDictionaryEnabled };
+    const record = listDictationLearningRecords(historyPath).find((item) => item.id === recordId);
+    const corrected = typeof correctedText === 'string' ? correctedText.trim() : '';
+    if (!record || !corrected) return outcome;
+    setDictationLearningCorrectedText(historyPath, recordId, corrected);
+    const submission = submitCorrection({
+      correctionsPath: getDictationCorrectionsPath(),
+      finalText: record.finalText,
+      correctedText: corrected,
+      previousCorrectedText: record.correctedText,
+      dictionaryText: settings.dictationDictionaryText ?? '',
+      nowMs: Date.now(),
+    });
+    outcome.pairs = submission.pairs;
+    outcome.promoted = submission.promoted;
+    outcome.skipped = submission.skipped;
+    if (submission.promoted.length) {
+      sendToWindows('settings:changed', saveSettings({ dictationDictionaryText: submission.dictionaryText }));
+    }
+    return outcome;
+  });
+  ipcMain.handle('dictation-corrections:list', () => listCorrections(getDictationCorrectionsPath()));
+  ipcMain.handle('dictation-corrections:remove', (_event, pair: DictationCorrectionPair) => {
+    const nextSettings = saveSettings({ dictationDictionaryText: removeDictionaryRule(loadSettings().dictationDictionaryText ?? '', pair) });
+    const corrections = forgetCorrection(getDictationCorrectionsPath(), pair);
+    sendToWindows('settings:changed', nextSettings);
+    return { corrections, settings: nextSettings };
+  });
   ipcMain.handle('dictation-learning:add-initial-prompt-term', (_event, term: string) => {
     const settings = loadSettings();
     const nextSettings = saveSettings({
@@ -2246,6 +2310,13 @@ app.whenReady().then(() => {
       try { resolve({ granted: !error && JSON.parse(stdout).granted === true, available: true }); }
       catch { resolve({ granted: false, available: true }); }
     }));
+  });
+  ipcMain.handle('permissions:targets', () => permissionTargets(process.execPath, getGlobalHotkeyCommand().command));
+  ipcMain.handle('permissions:reveal', (_event, which: 'app' | 'helper') => {
+    const targets = permissionTargets(process.execPath, getGlobalHotkeyCommand().command);
+    const chosen = which === 'helper' ? targets.helper : targets.app;
+    if (chosen && existsSync(chosen.path)) shell.showItemInFolder(chosen.path);
+    return { ok: Boolean(chosen) };
   });
   ipcMain.handle('permissions:check-accessibility', () => checkAccessibilityPermission());
   ipcMain.handle('permissions:request-accessibility', () => requestAccessibilityPermission());
@@ -2335,6 +2406,16 @@ app.whenReady().then(() => {
       await stopActiveSession();
     });
     rebuildTrayMenu();
+    return { ok: true };
+  });
+  ipcMain.handle('session:pause', () => {
+    if (activeSessionMode !== 'meeting') throw new Error('只有進行中的會議可以停止收音。');
+    bridge.pauseSession();
+    return { ok: true };
+  });
+  ipcMain.handle('session:resume', () => {
+    if (activeSessionMode !== 'meeting') throw new Error('目前沒有進行中的會議。');
+    bridge.resumeSession();
     return { ok: true };
   });
   ipcMain.handle('session:devices', async () => {
@@ -2477,10 +2558,11 @@ app.whenReady().then(() => {
   restartDictationHotkeyListener();
 
   ipcMain.handle('overlay:get-mode', () => ({ mode: overlayMode }));
+  ipcMain.handle('overlay:get-visible', () => ({ visible: Boolean(overlayWindow && !overlayWindow.isDestroyed() && overlayWindow.isVisible()) }));
   ipcMain.handle('overlay:show', () => {
     if (activeSessionMode === 'dictation') throw new Error('請先完成這次聽寫，再開啟字幕預覽。');
     overlaySuppressed = false;
-    setOverlayMode(activeSessionMode === 'subtitle' ? 'subtitle' : 'preview');
+    setOverlayMode(activeSessionMode === 'subtitle' || activeSessionMode === 'meeting' ? activeSessionMode : 'preview');
     if (!overlayWindow || overlayWindow.isDestroyed()) {
       createOverlayWindow();
     }

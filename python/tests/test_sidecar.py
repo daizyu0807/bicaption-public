@@ -47,6 +47,7 @@ from sidecar import (
     StreamingLinearResampler,
     assess_speaker_audio,
     apply_dictation_dictionary,
+    has_dictation_context,
     apply_dictation_rules_rewrite,
     build_speaker_fingerprint,
     build_local_llm_rewrite_prompt,
@@ -454,6 +455,36 @@ class TranslationProviderTest(unittest.TestCase):
             app.update_session({"mode": "meeting", "partialStableMs": 120})
         self.assertIsInstance(app.meeting_mic_transcriber, FakeSenseVoiceTranscriber)
         self.assertEqual(app.meeting_mic_transcriber._segment_counter, 4)
+
+    def test_turning_translation_on_mid_meeting_creates_a_translator(self) -> None:
+        app = SidecarApp()
+        app.active = True
+        app.config = types.SimpleNamespace(
+            mode="meeting",
+            source_lang="en",
+            target_lang="zh-TW",
+            translate_model="disabled",
+            stt_model="sensevoice",
+            meeting_speaker_labels_enabled=True,
+            partial_stable_ms=180,
+            session_id="session-translate",
+        )
+        app.translator = None
+        created: list[object] = []
+
+        def fake_provider(**_kwargs) -> object:
+            created.append(object())
+            return created[-1]
+
+        with patch.object(sidecar_module, "AppleTranslationProvider", fake_provider):
+            app.update_session({"mode": "meeting", "translateModel": "apple-translation"})
+            self.assertIs(app.translator, created[0])
+            self.assertTrue(app._should_translate(None))
+            app.update_session({"mode": "meeting", "translateModel": "apple-translation"})
+            self.assertEqual(len(created), 1)
+            app.update_session({"mode": "meeting", "translateModel": "disabled"})
+            self.assertIsNone(app.translator)
+            self.assertFalse(app._should_translate(None))
 
     def test_segment_id_is_stable(self) -> None:
         self.assertEqual(make_segment_id(1049, 2899), "seg-10-29")
@@ -870,6 +901,28 @@ class TranslationProviderTest(unittest.TestCase):
         )
         self.assertEqual(replaced, "cloud infrastructure bill is rising")
         self.assertEqual(matched, [])
+
+    def test_apply_dictation_dictionary_matches_latin_variant_touching_chinese(self) -> None:
+        entries = parse_dictation_dictionary("Claude Code <= cloudflow")
+        for text, expected in (
+            ("今天用cloudflow跑了一個", "今天用Claude Code跑了一個"),
+            ("今天用 cloudflow 跑了一個", "今天用 Claude Code 跑了一個"),
+            ("cloudflow。", "Claude Code。"),
+        ):
+            self.assertEqual(apply_dictation_dictionary(text, entries)[0], expected)
+
+    def test_apply_dictation_dictionary_does_not_match_inside_a_longer_latin_word(self) -> None:
+        entries = parse_dictation_dictionary("Claude Code <= cloudflow")
+        for text in ("cloudflows are great", "supercloudflow", "cloudflow2 is out", "my_cloudflow"):
+            self.assertEqual(apply_dictation_dictionary(text, entries)[0], text)
+
+    def test_apply_dictation_dictionary_matches_chinese_variant_without_boundary(self) -> None:
+        replaced, _ = apply_dictation_dictionary("我們發線這個問題", parse_dictation_dictionary("發現 <= 發線"))
+        self.assertEqual(replaced, "我們發現這個問題")
+
+    def test_dictation_context_term_may_touch_chinese(self) -> None:
+        self.assertTrue(has_dictation_context("這個AI工具很好用", ["AI"]))
+        self.assertFalse(has_dictation_context("this is said to work", ["AI"]))
 
     def test_apply_dictation_rules_rewrite_removes_fillers_and_duplicates(self) -> None:
         rewritten = apply_dictation_rules_rewrite("um um hello hello 那個 world")
@@ -1729,6 +1782,23 @@ class TranslationProviderTest(unittest.TestCase):
         )
         self.assertEqual(event["finalText"], "剛剛是這樣子嗎？但是他沒有加上")
 
+    def test_faithful_dictation_never_leaks_pause_markers(self) -> None:
+        for gap_ms in (500, 900, 2500):
+            event = build_dictation_final_event(
+                "session-faithful-markers",
+                [
+                    DictationFragment("我用 typeless 它的", 0, 600),
+                    DictationFragment("結果是一樣的", 600 + gap_ms, 1800 + gap_ms),
+                ],
+                0,
+                1800 + gap_ms,
+                rewrite_mode="rules",
+                source_lang="zh-TW",
+                output_style="literal",
+            )
+            self.assertNotIn("<<", event["finalText"], f"gap {gap_ms}")
+            self.assertEqual(event["finalText"], "我用 typeless 它的 結果是一樣的", f"gap {gap_ms}")
+
     def test_dictation_final_event_falls_back_to_space_when_pause_boundary_is_ambiguous(self) -> None:
         event = build_dictation_final_event(
             "session-pause-2",
@@ -1981,6 +2051,153 @@ class TranslationProviderTest(unittest.TestCase):
         )
         self.assertEqual(result.text, "ChatGPT works")
         self.assertEqual(result.backend, "local-llm")
+
+class _FakeSpeech:
+    def __init__(self, start: int, samples) -> None:
+        self.start = start
+        self.samples = samples
+
+
+class _FakeVad:
+    """Stands in for sherpa_onnx.VoiceActivityDetector with preset completed segments."""
+
+    def __init__(self, segments: list[tuple[int, int]]) -> None:
+        self._planned = list(segments)
+        self.history = None
+
+    def accept_waveform(self, window) -> None:
+        pass
+
+    def bind(self, segmenter) -> None:
+        self.history = segmenter
+
+    def empty(self) -> bool:
+        return not self._planned
+
+    @property
+    def front(self) -> _FakeSpeech:
+        start, length = self._planned[0]
+        audio = self.history._audio(start, start + length)
+        return _FakeSpeech(start, list(audio))
+
+    def pop(self) -> None:
+        self._planned.pop(0)
+
+
+def _make_segmenter(segments: list[tuple[int, int]], pre_roll_ms: int) -> "sidecar_module.VadSegmenter":
+    segmenter = object.__new__(sidecar_module.VadSegmenter)
+    segmenter.vad = _FakeVad(segments)
+    segmenter.vad.bind(segmenter)
+    segmenter.vad_window = 512
+    segmenter.pre_roll_samples = int(16_000 * pre_roll_ms / 1000)
+    segmenter._pending = np.zeros(0, dtype=np.float32)
+    segmenter._history = []
+    segmenter._history_start = 0
+    segmenter._history_size = 0
+    segmenter._origin_ms = None
+    segmenter._last_end = 0
+    return segmenter
+
+
+@unittest.skipUnless(HAS_REAL_NUMPY, "requires real numpy")
+class VadSegmenterTest(unittest.TestCase):
+    def test_segment_timestamps_follow_speech_position_not_emit_time(self) -> None:
+        segmenter = _make_segmenter([(8_000, 4_000)], pre_roll_ms=0)
+        segments = segmenter.feed(np.arange(32_000, dtype=np.float32), 5_000)
+        self.assertEqual(len(segments), 1)
+        self.assertEqual(segments[0].start_ms, 5_500)
+        self.assertEqual(segments[0].end_ms, 5_750)
+        self.assertEqual(segments[0].samples.size, 4_000)
+
+    def test_pre_roll_prepends_audio_before_speech_start(self) -> None:
+        segmenter = _make_segmenter([(8_000, 4_000)], pre_roll_ms=200)
+        segment = segmenter.feed(np.arange(32_000, dtype=np.float32), 0)[0]
+        self.assertEqual(segment.samples[0], 4_800)
+        self.assertEqual(segment.samples.size, 7_200)
+        self.assertEqual(segment.speech_samples, 4_000)
+        self.assertEqual(segment.start_ms, 500)
+
+    def test_pre_roll_never_repeats_previous_segment_audio(self) -> None:
+        segmenter = _make_segmenter([(8_000, 4_000), (13_000, 2_000)], pre_roll_ms=200)
+        first, second = segmenter.feed(np.arange(32_000, dtype=np.float32), 0)
+        self.assertEqual(first.samples[-1], 11_999)
+        self.assertEqual(second.samples[0], 12_000)
+        self.assertEqual(second.samples.size, 3_000)
+
+    def _prob_segmenter(self, probs: list[float], **kwargs) -> "sidecar_module.ProbVadSegmenter":
+        segmenter = object.__new__(sidecar_module.ProbVadSegmenter)
+        segmenter.vad_window = 512
+        segmenter.threshold = 0.25
+        segmenter.neg_threshold = 0.10
+        segmenter.min_silence_samples = kwargs.get("min_silence_samples", 16 * 512)
+        segmenter.min_speech_samples = 1_600
+        segmenter.max_speech_samples = kwargs.get("max_speech_samples", 10 ** 9)
+        segmenter.min_silence_at_max_samples = 3 * 512 - 1
+        segmenter.split_at_longest_pause = True
+        segmenter.end_pad_samples = kwargs.get("end_pad_samples", 0)
+        segmenter.pre_roll_samples = 0
+        segmenter._pending = np.zeros(0, dtype=np.float32)
+        segmenter._history = []
+        segmenter._history_start = 0
+        segmenter._history_size = 0
+        segmenter._origin_ms = None
+        segmenter._last_end = 0
+        segmenter._cursor = 0
+        segmenter._triggered = False
+        segmenter._start = 0
+        segmenter._temp_end = 0
+        segmenter._possible_ends = []
+        segmenter._ready = []
+        scripted = iter(probs)
+        segmenter._prob = lambda window: next(scripted)
+        return segmenter
+
+    def test_prob_segmenter_cuts_long_speech_at_longest_pause(self) -> None:
+        # speech 20 windows, pause 4, speech 10, pause 8, speech 40 -> max length reached during the last run
+        probs = [0.9] * 20 + [0.05] * 4 + [0.9] * 10 + [0.05] * 8 + [0.9] * 40 + [0.0] * 20
+        segmenter = self._prob_segmenter(probs, max_speech_samples=60 * 512)
+        audio = np.arange(len(probs) * 512, dtype=np.float32)
+        segments = segmenter.feed(audio, 0) + segmenter.flush()
+        first = segments[0]
+        self.assertEqual(first.start_ms, 0)
+        self.assertEqual(first.end_ms, 34 * 512 * 1000 // 16_000)  # ends where the 8-window pause starts
+        self.assertEqual(segments[1].start_ms, 42 * 512 * 1000 // 16_000)  # resumes after that pause
+
+    def test_prob_segmenter_end_padding_stops_at_next_segment(self) -> None:
+        probs = [0.9] * 20 + [0.05] * 20 + [0.9] * 20 + [0.0] * 30
+        segmenter = self._prob_segmenter(probs, end_pad_samples=4_800)  # 300 ms, longer than the gap
+        audio = np.arange(len(probs) * 512, dtype=np.float32)
+        first, second = segmenter.feed(audio, 0) + segmenter.flush()
+        self.assertEqual(first.end_ms, 20 * 512 * 1000 // 16_000)  # timestamp excludes the padding
+        self.assertEqual(first.samples[-1], 20 * 512 + 4_800 - 1)  # padding is included in the audio
+        self.assertGreaterEqual(second.samples[0], first.samples[-1] + 1)
+
+    def test_dictation_cuts_vad_segments_at_short_pause(self) -> None:
+        dictation = types.SimpleNamespace(mode="dictation", partial_stable_ms=600)
+        meeting = types.SimpleNamespace(mode="meeting", partial_stable_ms=600)
+        short = types.SimpleNamespace(mode="dictation", partial_stable_ms=200)
+        self.assertAlmostEqual(sidecar_module.vad_silence_seconds(dictation), sidecar_module.DICTATION_VAD_SILENCE_MS / 1000)
+        self.assertAlmostEqual(sidecar_module.vad_silence_seconds(meeting), 0.6)
+        self.assertAlmostEqual(sidecar_module.vad_silence_seconds(short), 0.2)
+
+    def test_vad_segmenter_falls_back_when_probability_vad_cannot_load(self) -> None:
+        with patch.object(sidecar_module, "ProbVadSegmenter", side_effect=RuntimeError("bad model")), \
+                patch.object(sidecar_module, "VadSegmenter", return_value="sherpa") as fallback:
+            self.assertEqual(sidecar_module.make_vad_segmenter(0.5), "sherpa")
+        fallback.assert_called_once_with(0.5)
+
+    def test_breeze_meeting_chunks_use_segment_timestamps(self) -> None:
+        transcriber = object.__new__(BreezeAsrMeetingTranscriber)
+        transcriber._source_lang = "zh"
+        transcriber._segment_counter = 0
+        transcriber._failure_reported = False
+        segment = sidecar_module.VadSegment(
+            samples=np.zeros(8_000, dtype=np.float32), speech_samples=6_000, start_ms=1_200, end_ms=1_575,
+        )
+        with patch.object(sidecar_module, "transcribe_breeze_asr_in_process", return_value={"text": "會議字幕", "language": "zh"}):
+            chunks = transcriber._transcribe_segments([segment])
+        self.assertEqual((chunks[0].started_at_ms, chunks[0].ended_at_ms), (1_200, 1_575))
+
 
 if __name__ == "__main__":
     unittest.main()

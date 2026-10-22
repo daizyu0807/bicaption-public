@@ -1,6 +1,6 @@
-export type OverlayMode = 'hidden' | 'subtitle' | 'dictation' | 'preview';
+export type OverlayMode = 'hidden' | 'subtitle' | 'meeting' | 'dictation' | 'preview';
 export function shouldRenderSubtitleOverlay(mode: OverlayMode, sessionState: string, hasCaptions: boolean): boolean {
-  return mode === 'preview' || mode === 'subtitle' || hasCaptions || ['streaming','connecting'].includes(sessionState);
+  return mode === 'preview' || mode === 'subtitle' || mode === 'meeting' || hasCaptions || ['streaming','connecting'].includes(sessionState);
 }
 export function getSubtitlePreview(source: string, target: string) {
   const samples: Record<string,string> = {
