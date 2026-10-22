@@ -72,7 +72,51 @@ def write_wav(path: Path, audio: Any, sample_rate: int = 16000) -> None:
         wav_file.writeframes(pcm16.tobytes())
 
 
+class FakeExtractor:
+    """Embeds a clip as [mean, 1] so clips with similar amplitude look alike."""
+
+    class Stream:
+        def __init__(self):
+            self.audio = None
+
+        def accept_waveform(self, sample_rate, waveform):
+            self.audio = waveform
+
+        def input_finished(self):
+            pass
+
+    def create_stream(self):
+        return self.Stream()
+
+    def compute(self, stream):
+        return [float(abs(stream.audio).mean()) * 10, 1.0]
+
+
 class SpeakerBenchmarkTest(unittest.TestCase):
+    def test_summary_reports_whether_a_threshold_can_separate_the_groups(self) -> None:
+        separable = summarize_results([
+            types.SimpleNamespace(expected_match=True, outcome="true_positive", confidence=0.9),
+            types.SimpleNamespace(expected_match=False, outcome="true_negative", confidence=0.5),
+        ], 0.8)
+        self.assertTrue(separable["separable"])
+        self.assertEqual((separable["minPositiveConfidence"], separable["maxNegativeConfidence"]), (0.9, 0.5))
+        overlapping = summarize_results([
+            types.SimpleNamespace(expected_match=True, outcome="true_positive", confidence=0.9),
+            types.SimpleNamespace(expected_match=False, outcome="false_positive", confidence=0.95),
+        ], 0.8)
+        self.assertFalse(overlapping["separable"])
+
+    @unittest.skipUnless(HAS_REAL_NUMPY, "needs numpy")
+    def test_embedding_scorer_uses_cosine_similarity_of_the_extractor_output(self) -> None:
+        scorer = speaker_benchmark.EmbeddingScorer("unused.onnx", extractor=FakeExtractor())
+        quiet = np.full(16000, 0.05, dtype=np.float32)
+        loud = np.full(16000, 0.5, dtype=np.float32)
+        reference = scorer.reference(quiet)
+        self.assertAlmostEqual(scorer.confidence(reference, quiet), 1.0, places=5)
+        self.assertLess(scorer.confidence(reference, loud), scorer.confidence(reference, quiet))
+        self.assertEqual(scorer.name, "embedding")
+
+
     def test_summarize_results_computes_rates(self) -> None:
         result = summarize_results([
             types.SimpleNamespace(expected_match=True, outcome="true_positive", confidence=0.9),

@@ -1,4 +1,5 @@
-export type SessionState = 'idle' | 'connecting' | 'streaming' | 'error' | 'stopped';
+/** `paused`: a meeting that is still open but not listening. */
+export type SessionState = 'idle' | 'connecting' | 'streaming' | 'paused' | 'error' | 'stopped';
 export type SessionMode = 'subtitle' | 'dictation' | 'meeting';
 export type DictationOutputAction = 'copy' | 'paste' | 'copy-and-paste';
 
@@ -56,6 +57,15 @@ export interface CaptionConfig {
   meetingLocalSpeakerFingerprint?: string;
   meetingNotesPrompt?: string;
   meetingSaveTranscript?: boolean;
+  /** Personal dictionary the sidecar applies to meeting text (see buildMeetingDictionaryField). */
+  meetingDictionaryText?: string;
+  /** Tell apart voices inside one source (needs the speaker model; the main process resolves its path). */
+  meetingDiarizationEnabled?: boolean;
+  /** Cosine threshold for starting a new speaker: higher splits more readily. */
+  meetingDiarizationThreshold?: number;
+  /** How many people are in the meeting, when the user knows: an upper bound for the speaker count. Empty/null = automatic. */
+  meetingExpectedSpeakers?: number | null;
+  meetingSpeakerModelPath?: string;
   meetingTranscriptDirectory?: string;
   /** Named pipe path for Electron-driven system audio capture (SCK via desktopCapturer). */
   sckPipePath?: string;
@@ -153,6 +163,7 @@ export interface DictationLearningRecord {
   rewriteApplied: boolean;
   latencyMs: number;
   candidates: DictationLearningCandidate[];
+  correctedText?: string;
 }
 
 export type MeetingSpeakerKind = 'source-default' | 'verified-local' | 'unverified-local' | 'remote-default';
@@ -173,6 +184,12 @@ export interface MeetingCaptionEvent extends SessionScopedEvent {
   translatedText?: string;
   tsStartMs: number;
   tsEndMs: number;
+}
+
+/** Sent once when a meeting ends: every segment's speaker after the whole meeting was grouped again. */
+export interface MeetingSpeakersRelabeledEvent extends SessionScopedEvent {
+  type: 'meeting_speakers_relabeled';
+  entries: Array<{ segmentId: string; speakerId: string; speakerLabel: string; turnId: string }>;
 }
 
 export interface MeetingNotesRequest {
@@ -196,12 +213,25 @@ export interface MeetingNotesResult {
 export interface MeetingCopilotInsightsRequest {
   transcriptText: string;
   targetLang: string;
+  /** 'recent' (default) reads the last 2000 characters; 'full' reads windows across the whole meeting. */
+  scope?: 'recent' | 'full';
 }
 
 export interface MeetingCopilotInsightsResult {
   summary: string;
   topics: string[];
   reminders: string[];
+  /** The transcript quote behind each reminder, aligned by index with `reminders`. */
+  reminderEvidence: string[];
+  /**
+   * The model's content check refused the version that quotes the transcript, so some or all of the text was summarized
+   * without reminders; the window shows a note instead of an empty list.
+   */
+  remindersSkipped?: boolean;
+  /** Whole-meeting runs only: how much of the transcript the windows covered. */
+  coverage?: { analyzedChars: number; totalChars: number; windows: number; failedWindows: number };
+  /** Whole-meeting runs only: some windows or the final merge failed, so the result is incomplete. */
+  partial?: boolean;
 }
 
 export interface MeetingReportRequest {
@@ -255,6 +285,7 @@ export type SidecarEvent =
   | DictationStateEvent
   | DictationFinalEvent
   | MeetingCaptionEvent
+  | MeetingSpeakersRelabeledEvent
   | SessionStoppedAckEvent
   | ErrorEvent;
 
@@ -321,6 +352,20 @@ export interface AppSettings {
   meetingSttModel: string;
   meetingTranslateModel: string;
   meetingSpeakerLabelsEnabled: boolean;
+  /** Apply the personal dictionary (dictation settings) to live meeting text and imported audio. */
+  meetingApplyDictionary: boolean;
+  /** Names given to the speakers of the current meeting, keyed by speaker id; cleared when a new meeting starts. */
+  meetingSpeakerNames: Record<string, string>;
+  /** Open the floating caption window when a meeting starts (it can still be closed or reopened during the meeting). */
+  meetingOverlayEnabled: boolean;
+  /** Label different voices inside the same source (我方 / 我方 2, 遠端 / 遠端 2); needs the speaker model download. */
+  meetingDiarizationEnabled: boolean;
+  /** How readily a different voice becomes a new speaker: 0.45 low, 0.6 medium, 0.72 high. */
+  meetingDiarizationThreshold: number;
+  /** Optional number of people in the meeting (1-8); null leaves it to the app. It caps the speakers and the final regrouping. */
+  meetingExpectedSpeakers: number | null;
+  /** What the floating meeting overlay shows for each line. */
+  meetingOverlayContent: 'both' | 'translation-only';
   meetingMicrophoneLabel: string;
   meetingSystemLabel: string;
   meetingLocalSpeakerVerificationEnabled: boolean;
@@ -357,12 +402,13 @@ export interface ModelStatus {
   breezeGguf: boolean;
   breezeGgufRuntime: boolean;
   vad: boolean;
+  speakerEmbedding: boolean;
   ffmpeg: boolean;
   ready: boolean;
 }
 
 export interface ModelDownloadProgress {
-  stage: 'sensevoice' | 'breeze-asr-25' | 'qwen3-asr' | 'breeze-gguf' | 'vad' | 'extracting';
+  stage: 'sensevoice' | 'breeze-asr-25' | 'qwen3-asr' | 'breeze-gguf' | 'vad' | 'speaker' | 'extracting';
   percent: number;
   downloadedMB: number;
   totalMB: number;
@@ -379,4 +425,23 @@ export interface AppleIntelligenceReply {
 export interface AppleTranslationStatus {
   status: 'installed' | 'supported' | 'unsupported' | 'error';
   message?: string;
+}
+
+export interface DictationCorrectionPair {
+  wrong: string;
+  right: string;
+}
+
+export interface DictationStoredCorrection extends DictationCorrectionPair {
+  count: number;
+  firstAtMs: number;
+  lastAtMs: number;
+  promoted: boolean;
+}
+
+export interface DictationCorrectionOutcome {
+  pairs: DictationCorrectionPair[];
+  promoted: DictationCorrectionPair[];
+  skipped: Array<DictationCorrectionPair & { reason: 'duplicate' | 'conflict' }>;
+  dictionaryEnabled: boolean;
 }

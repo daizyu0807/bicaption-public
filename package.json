@@ -1,6 +1,6 @@
 {
   "name": "bicaption",
-  "version": "0.1.13",
+  "version": "0.1.14",
   "description": "Realtime bilingual caption overlay for macOS — local STT with Apple on-device translation",
   "license": "MIT",
   "author": "davedai",
@@ -30,7 +30,7 @@
     "verify:app": "bash scripts/verify-app-artifact.sh",
     "type-check": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.electron.json",
     "test": "tsx --test tests/**/*.test.ts",
-    "test:sidecar": ".venv/bin/python -m unittest python.tests.test_sidecar -v && .venv/bin/python -m unittest python.tests.test_apple_translation -v",
+    "test:sidecar": ".venv/bin/python -m unittest python.tests.test_sidecar -v && .venv/bin/python -m unittest python.tests.test_meeting_dictionary -v && .venv/bin/python -m unittest python.tests.test_meeting_speakers -v && .venv/bin/python -m unittest python.tests.test_meeting_pause -v && .venv/bin/python -m unittest python.tests.test_apple_translation -v",
     "sidecar:deps": "bash scripts/analyze-sidecar-deps.sh",
     "sidecar:torch-gate": "bash scripts/verify-torch-free-import.sh",
     "sidecar:venv:dry-run": "bash scripts/prepare-sidecar-packaging-venv.sh --dry-run --with-build-tool",

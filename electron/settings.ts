@@ -1,6 +1,9 @@
 import Store from 'electron-store';
 import { migrateRetiredSttModel } from './stt-model-migration.js';
+import { sanitizeSpeakerNames } from './speaker-names.js';
+import { resolveDictationOutputStyle } from './dictation-output-style.js';
 import type { AppSettings } from './types.js';
+import { normalizeExpectedSpeakers } from './expected-speakers.js';
 
 const DEPRECATED_LOCAL_LLM_MODELS = new Set([
   'mlx-community/gemma-4-e4b-it-8bit',
@@ -200,6 +203,13 @@ Literal transcript:
   meetingSttModel: 'sensevoice',
   meetingTranslateModel: 'disabled',
   meetingSpeakerLabelsEnabled: true,
+  meetingOverlayContent: 'both',
+  meetingApplyDictionary: true,
+  meetingDiarizationEnabled: true,
+  meetingOverlayEnabled: true,
+  meetingSpeakerNames: {},
+  meetingDiarizationThreshold: 0.6,
+  meetingExpectedSpeakers: null,
   meetingMicrophoneLabel: '我方',
   meetingSystemLabel: '遠端',
   meetingLocalSpeakerVerificationEnabled: false,
@@ -239,11 +249,6 @@ function shouldApplyFastDictationDefaults(stored: Partial<AppSettings> & { devic
     && (stored.dictationEndpointMs === undefined || stored.dictationEndpointMs === LEGACY_DICTATION_ENDPOINT_MS)
     && (stored.dictationRewriteMode === undefined || stored.dictationRewriteMode === LEGACY_DICTATION_REWRITE_MODE)
     && (stored.dictationOutputStyle === undefined || stored.dictationOutputStyle === LEGACY_DICTATION_OUTPUT_STYLE);
-}
-
-function shouldUpgradeDictationOutputStyle(stored: Partial<AppSettings>) {
-  return stored.dictationOutputStyle === undefined
-    || stored.dictationOutputStyle === 'literal';
 }
 
 const store = new Store<AppSettings>({
@@ -298,6 +303,13 @@ export function loadSettings(): AppSettings {
     ),
     meetingSourceMode: stored.meetingSourceMode ?? defaultSettings.meetingSourceMode,
     meetingSpeakerLabelsEnabled: stored.meetingSpeakerLabelsEnabled ?? defaultSettings.meetingSpeakerLabelsEnabled,
+    meetingSpeakerNames: sanitizeSpeakerNames(stored.meetingSpeakerNames),
+    meetingOverlayEnabled: stored.meetingOverlayEnabled ?? defaultSettings.meetingOverlayEnabled,
+    meetingDiarizationEnabled: stored.meetingDiarizationEnabled ?? defaultSettings.meetingDiarizationEnabled,
+    meetingDiarizationThreshold: [0.45, 0.6, 0.72].includes(stored.meetingDiarizationThreshold as number) ? stored.meetingDiarizationThreshold as number : defaultSettings.meetingDiarizationThreshold,
+    meetingExpectedSpeakers: normalizeExpectedSpeakers(stored.meetingExpectedSpeakers),
+    meetingApplyDictionary: stored.meetingApplyDictionary ?? defaultSettings.meetingApplyDictionary,
+    meetingOverlayContent: stored.meetingOverlayContent === 'translation-only' ? 'translation-only' : defaultSettings.meetingOverlayContent,
     meetingMicrophoneLabel: stored.meetingMicrophoneLabel ?? defaultSettings.meetingMicrophoneLabel,
     meetingSystemLabel: stored.meetingSystemLabel ?? defaultSettings.meetingSystemLabel,
     meetingLocalSpeakerVerificationEnabled: stored.meetingLocalSpeakerVerificationEnabled ?? defaultSettings.meetingLocalSpeakerVerificationEnabled,
@@ -315,9 +327,7 @@ export function loadSettings(): AppSettings {
     current.dictationEndpointMs = defaultSettings.dictationEndpointMs;
     current.dictationRewriteMode = defaultSettings.dictationRewriteMode;
   }
-  if (shouldUpgradeDictationOutputStyle(stored)) {
-    current.dictationOutputStyle = defaultSettings.dictationOutputStyle;
-  }
+  current.dictationOutputStyle = resolveDictationOutputStyle(stored.dictationOutputStyle, defaultSettings.dictationOutputStyle);
   return current;
 }
 

@@ -93,3 +93,33 @@ test('a recovered translation clears its stale warning without hiding other erro
   const audioError = reduceMeetingEvent(active,{type:'error',mode:'meeting',sessionId:'m',code:'capture_failed',message:'audio problem',recoverable:true});
   assert.equal(reduceMeetingEvent(audioError,caption).lastError,'audio problem');
 });
+
+test('the end-of-meeting regrouping replaces speakers and turns, and keeps the translations', () => {
+  const base = { mode: 'meeting' as const, sessionId: 'meeting-2', source: 'system' as const, targetLang: 'zh-TW', speakerKind: 'remote-default' as const };
+  let state = reduceMeetingEvent(initialMeetingViewState, { type: 'session_state', mode: 'meeting', sessionId: 'meeting-2', state: 'connecting' });
+  const live = [
+    ['seg-1', 'system', '遠端', 'turn-1', 0],
+    ['seg-2', 'system-2', '遠端 2', 'turn-2', 5000],
+    ['seg-3', 'system-3', '遠端 3', 'turn-3', 10000],
+  ] as const;
+  for (const [segmentId, speakerId, speakerLabel, turnId, tsStartMs] of live) {
+    state = reduceMeetingEvent(state, {
+      type: 'meeting_caption', ...base, segmentId, speakerId, speakerLabel, turnId,
+      text: `line ${segmentId}`, translatedText: `譯 ${segmentId}`, tsStartMs, tsEndMs: tsStartMs + 3000,
+    });
+  }
+  const relabeled = reduceMeetingEvent(state, {
+    type: 'meeting_speakers_relabeled', mode: 'meeting', sessionId: 'meeting-2',
+    entries: [
+      { segmentId: 'seg-1', speakerId: 'system', speakerLabel: '遠端', turnId: 'turn-r1' },
+      { segmentId: 'seg-2', speakerId: 'system-2', speakerLabel: '遠端 2', turnId: 'turn-r2' },
+      { segmentId: 'seg-3', speakerId: 'system', speakerLabel: '遠端', turnId: 'turn-r3' },
+    ],
+  });
+  assert.deepEqual(relabeled.entries.map((entry) => [entry.speakerId, entry.speakerLabel, entry.turnId]), [
+    ['system', '遠端', 'turn-r1'], ['system-2', '遠端 2', 'turn-r2'], ['system', '遠端', 'turn-r3'],
+  ]);
+  assert.deepEqual(relabeled.entries.map((entry) => entry.translatedText), ['譯 seg-1', '譯 seg-2', '譯 seg-3']);
+  // Another session's relabel is ignored.
+  assert.equal(reduceMeetingEvent(state, { type: 'meeting_speakers_relabeled', mode: 'meeting', sessionId: 'other', entries: [] }), state);
+});

@@ -87,3 +87,12 @@ export function appendDictationLearningRecord(
   writeHistory(filePath, [nextRecord, ...current].slice(0, MAX_HISTORY_RECORDS));
   return nextRecord;
 }
+
+export function setDictationLearningCorrectedText(filePath: string, id: string, correctedText: string) {
+  const records = readHistory(filePath);
+  const target = records.find((record) => record.id === id);
+  if (!target) return undefined;
+  target.correctedText = correctedText;
+  writeHistory(filePath, records);
+  return target;
+}

@@ -1,6 +1,7 @@
 import { app } from 'electron';
-import { createWriteStream, existsSync, lstatSync, mkdirSync, renameSync, rmSync, symlinkSync } from 'node:fs';
+import { createReadStream, createWriteStream, existsSync, lstatSync, mkdirSync, renameSync, rmSync, symlinkSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import https from 'node:https';
@@ -21,6 +22,11 @@ const QWEN3_ASR_MODEL_FILE = 'Qwen3-ASR-0.6B-Q4_K_M.gguf';
 const BREEZE_GGUF_MODEL_FILE = 'Breeze-ASR-25-Q4_K_M.gguf';
 const BREEZE_GGUF_MODEL_URL = 'https://huggingface.co/handy-computer/Breeze-ASR-25-gguf/resolve/main/Breeze-ASR-25-Q4_K_M.gguf';
 const QWEN3_ASR_MODEL_URL = 'https://huggingface.co/handy-computer/Qwen3-ASR-0.6B-gguf/resolve/main/Qwen3-ASR-0.6B-Q4_K_M.gguf';
+/** 3D-Speaker CAM++ zh/en (Apache-2.0 upstream) as converted for sherpa-onnx; the hash pins the exact file that was benchmarked. */
+export const SPEAKER_MODEL_FILE = '3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx';
+const SPEAKER_MODEL_URL = 'https://huggingface.co/csukuangfj/speaker-embedding-models/resolve/main/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx';
+const SPEAKER_MODEL_SHA256 = 'aa3cfc16963a10586a9393f5035d6d6b57e98d358b347f80c2a30bf4f00ceba2';
+
 export interface ModelStatus {
   sensevoice: boolean;
   breezeAsr: boolean;
@@ -30,15 +36,24 @@ export interface ModelStatus {
   breezeGguf: boolean;
   breezeGgufRuntime: boolean;
   vad: boolean;
+  speakerEmbedding: boolean;
   ffmpeg: boolean;
   ready: boolean;
 }
 
 export interface ModelDownloadProgress {
-  stage: 'sensevoice' | 'breeze-asr-25' | 'qwen3-asr' | 'breeze-gguf' | 'vad' | 'extracting';
+  stage: 'sensevoice' | 'breeze-asr-25' | 'qwen3-asr' | 'breeze-gguf' | 'vad' | 'speaker' | 'extracting';
   percent: number;
   downloadedMB: number;
   totalMB: number;
+}
+
+/** SHA-256 of a file, streamed so a large model never sits in memory. */
+export function sha256File(path: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const hash = createHash('sha256');
+    createReadStream(path).on('data', (chunk) => hash.update(chunk)).on('error', reject).on('end', () => resolve(hash.digest('hex')));
+  });
 }
 
 export class ModelDownloader extends EventEmitter {
@@ -67,6 +82,7 @@ export class ModelDownloader extends EventEmitter {
     const breezeGgufRuntime = qwen3AsrRuntime;
     const breezeGguf = breezeGgufRuntime && existsSync(join(this.pythonDir, BREEZE_GGUF_MODEL_FILE));
     const vad = existsSync(join(this.pythonDir, VAD_MODEL_FILE));
+    const speakerEmbedding = existsSync(join(this.pythonDir, SPEAKER_MODEL_FILE));
     let ffmpeg = false;
     try {
       execFileSync('ffmpeg', ['-version'], { stdio: 'ignore' });
@@ -83,6 +99,7 @@ export class ModelDownloader extends EventEmitter {
       breezeGgufRuntime,
       breezeGguf,
       vad,
+      speakerEmbedding,
       ffmpeg,
       ready: sensevoice && vad,
     };
@@ -92,12 +109,13 @@ export class ModelDownloader extends EventEmitter {
     this.aborted = true;
   }
 
-  private static readonly MODEL_MAP: Record<string, { dir?: string; file?: string; url?: string; stage: 'sensevoice' | 'breeze-asr-25' | 'qwen3-asr' | 'breeze-gguf' | 'vad'; isArchive: boolean; packageName?: string; isBreezeAsr?: boolean }> = {
+  private static readonly MODEL_MAP: Record<string, { dir?: string; file?: string; url?: string; stage: 'sensevoice' | 'breeze-asr-25' | 'qwen3-asr' | 'breeze-gguf' | 'vad' | 'speaker'; isArchive: boolean; packageName?: string; isBreezeAsr?: boolean; sha256?: string }> = {
     sensevoice: { dir: SENSEVOICE_MODEL_DIR, url: SENSEVOICE_ARCHIVE_URL, stage: 'sensevoice', isArchive: true },
     'breeze-asr-25': { stage: 'breeze-asr-25', isArchive: false, isBreezeAsr: true },
     'qwen3-asr': { file: QWEN3_ASR_MODEL_FILE, url: QWEN3_ASR_MODEL_URL, stage: 'qwen3-asr', isArchive: false, packageName: 'transcribe-cpp' },
     'breeze-gguf': { file: BREEZE_GGUF_MODEL_FILE, url: BREEZE_GGUF_MODEL_URL, stage: 'breeze-gguf', isArchive: false, packageName: 'transcribe-cpp' },
     vad: { file: VAD_MODEL_FILE, url: VAD_MODEL_URL, stage: 'vad', isArchive: false },
+    speaker: { file: SPEAKER_MODEL_FILE, url: SPEAKER_MODEL_URL, stage: 'speaker', isArchive: false, sha256: SPEAKER_MODEL_SHA256 },
   };
 
   async downloadOne(modelKey: string): Promise<void> {
@@ -123,7 +141,15 @@ export class ModelDownloader extends EventEmitter {
         await this.installPythonPackage(entry.packageName, entry.stage);
         if (this.aborted) return;
       }
-      await this.downloadFile(entry.url!, join(this.pythonDir, entry.file!), entry.stage);
+      const target = join(this.pythonDir, entry.file!);
+      await this.downloadFile(entry.url!, target, entry.stage);
+      if (entry.sha256 && !this.aborted && existsSync(target)) {
+        const actual = await sha256File(target);
+        if (actual !== entry.sha256) {
+          rmSync(target, { force: true });
+          throw new Error(`下載的 ${entry.stage} 模型檔案校驗失敗（SHA-256 不符），已刪除，請重試。`);
+        }
+      }
     }
 
     if (!this.aborted) {

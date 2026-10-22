@@ -53,7 +53,7 @@ function shouldTraceEvent(event: SidecarEvent): boolean {
 }
 
 interface SidecarCommand {
-  command: 'start_session' | 'stop_session' | 'ping' | 'update_session';
+  command: 'start_session' | 'stop_session' | 'pause_session' | 'resume_session' | 'ping' | 'update_session';
   payload: Record<string, unknown> | CaptionConfig | SessionUpdatePayload;
 }
 
@@ -191,6 +191,14 @@ export class SidecarBridge extends EventEmitter {
     });
     this.send({ command: 'stop_session', payload: {} });
     return this.pendingStopPromise;
+  }
+
+  pauseSession() {
+    this.send({ command: 'pause_session', payload: {} });
+  }
+
+  resumeSession() {
+    this.send({ command: 'resume_session', payload: {} });
   }
 
   ping() {

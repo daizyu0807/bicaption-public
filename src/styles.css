@@ -852,6 +852,20 @@ button.secondary {
   align-items: center;
 }
 
+.dictation-correction-actions {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  margin-top: 8px;
+}
+
+.dictation-correction-actions .dictation-learning-label {
+  margin: 0;
+  flex: 1;
+  min-width: 0;
+}
+
 .dictation-learning-list {
   display: flex;
   flex-direction: column;
@@ -1516,6 +1530,29 @@ button.secondary {
 .caption-translation {
   color: #ffcf95;
   font-size: 0.92em;
+}
+
+.meeting-overlay-row {
+  margin-bottom: 6px;
+}
+
+.meeting-overlay-row-partial {
+  opacity: 0.85;
+}
+
+.meeting-overlay-speaker {
+  align-self: flex-start;
+  padding: 0 6px;
+  border-radius: 4px;
+  font-size: 0.7em;
+  line-height: 1.6;
+  background: rgba(255, 255, 255, 0.16);
+  color: rgba(255, 255, 255, 0.85);
+}
+
+.meeting-overlay-speaker-remote {
+  background: rgba(255, 179, 108, 0.28);
+  color: #ffd9ae;
 }
 
 /* ── Model download ── */
@@ -4033,9 +4070,10 @@ button {
 
 .va-meeting-feature-footer {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 10px 12px;
   padding: 12px 18px;
   border-top: 1px solid var(--bc-divider, rgba(139,122,100,0.14));
   background: var(--bc-card-soft, #fbf5ea);
@@ -4045,6 +4083,7 @@ button {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex: 1 1 240px;
   min-width: 0;
   font-size: 12px;
   font-weight: 600;
@@ -4064,11 +4103,6 @@ button {
   box-shadow: 0 0 0 3px rgba(233, 138, 82, 0.2);
 }
 
-.va-meeting-feature-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
 
 .va-meeting-copilot-body {
   display: flex;
@@ -4078,7 +4112,13 @@ button {
 
 .va-meeting-insight-grid {
   display: grid;
+  grid-template-columns: 1fr 1fr;
   gap: 10px;
+}
+
+/* The summary reads across the whole card; topics and reminders sit side by side under it. */
+.va-meeting-insight-grid > .va-meeting-insight-section:first-child {
+  grid-column: 1 / -1;
 }
 
 .va-meeting-insight-section {
@@ -4629,3 +4669,590 @@ body[data-theme='dark'] .va-footer {
 
 .va-footer .setup-footer-actions { align-items: center; }
 .va-footer .setup-footer-actions button { display: inline-flex; align-items: center; justify-content: center; line-height: 20px; }
+
+/* ── Meeting card: live / log views ── */
+
+.va-meeting-view-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  /* The card has no body padding of its own (its header carries 20px), so the bar and the live stage add theirs. */
+  padding: 14px 20px 12px;
+}
+
+.va-meeting-log-tools {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.va-meeting-translation-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.9em;
+}
+
+.va-meeting-live {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-height: 220px;
+  max-height: 360px;
+  overflow-y: auto;
+  margin: 0 20px 16px;
+  padding: 16px;
+  border-radius: 12px;
+  background: rgba(20, 20, 24, 0.88);
+  color: #fff;
+}
+
+.va-meeting-live .va-meeting-empty {
+  background: transparent;
+  border-color: rgba(255, 255, 255, 0.22);
+  color: rgba(255, 255, 255, 0.72);
+}
+
+.va-meeting-live-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+/* With few rows the newest sit at the bottom, like the overlay; with many the stage scrolls to them. */
+.va-meeting-live > :first-child {
+  margin-top: auto;
+}
+
+/* The wrapper anchors the "回到最新" button so it floats over the lower right of the text area instead of taking a row. */
+.va-meeting-follow-wrap {
+  position: relative;
+}
+
+.va-meeting-follow-wrap[hidden] {
+  display: none;
+}
+
+.va-meeting-follow-button {
+  position: absolute;
+  right: 36px;
+  bottom: 30px;
+  z-index: 2;
+  box-shadow: 0 8px 18px -8px rgba(15, 23, 42, 0.55);
+}
+
+.va-meeting-live-row-partial {
+  opacity: 0.7;
+}
+
+.va-meeting-live-speaker {
+  align-self: flex-start;
+  padding: 0 8px;
+  border-radius: 4px;
+  font-size: 0.75em;
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.va-meeting-live-speaker-remote {
+  background: rgba(255, 179, 108, 0.28);
+  color: #ffd9ae;
+}
+
+.va-meeting-live-source,
+.va-meeting-live-translation,
+.va-meeting-live-hint {
+  margin: 0;
+  font-size: 1.15em;
+  line-height: 1.5;
+}
+
+.va-meeting-live-translation {
+  color: #ffcf95;
+}
+
+.va-meeting-live-hint {
+  opacity: 0.55;
+  font-size: 0.9em;
+}
+
+.va-meeting-search-count {
+  margin: 0 0 6px;
+  font-size: 0.85em;
+  opacity: 0.7;
+}
+
+.va-meeting-thread[hidden] {
+  display: none;
+}
+
+.va-meeting-insight-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.va-meeting-evidence-link {
+  margin-left: 8px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-size: 0.85em;
+  text-decoration: underline;
+  opacity: 0.7;
+  cursor: pointer;
+}
+
+.va-meeting-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  padding: 10px 18px 14px;
+  border-top: 1px solid var(--bc-divider, rgba(139, 122, 100, 0.14));
+}
+
+.va-meeting-toolbar-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+
+/* Format menu and 匯出 read as one control: the menu picks the file type, the button writes the file. */
+/* Clearing is destructive, so it sits apart on the far side. */
+.va-meeting-overlay-toggle {
+  flex-shrink: 0;
+}
+
+/* One recognized segment per line inside a speaker's bubble, so a long monologue is not a single block. */
+.va-meeting-turn-line + .va-meeting-turn-line {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--bc-divider, rgba(139, 122, 100, 0.2));
+}
+
+.va-meeting-status-dot.paused {
+  background: #d9a441;
+  box-shadow: 0 0 0 3px rgba(217, 164, 65, 0.22);
+}
+
+.meeting-overlay-paused {
+  align-self: flex-start;
+  padding: 0 8px;
+  border-radius: 4px;
+  font-size: 0.75em;
+  background: rgba(217, 164, 65, 0.3);
+  color: #ffe2a3;
+}
+
+/* ───────────────────────────────────────────────────────────────────────────
+   Button system for the meeting tab.
+   One size (38px pill), four roles, and the same hover / pressed / focus / disabled behaviour everywhere:
+     primary         the one main action (開始會議)
+     secondary       everything else that is safe (複製, 匯出, 字幕視窗, 套用目前會議, 停止收音 …)
+     danger          ends something (結束會議)
+     danger-outline  destroys data (清空)
+   The double class beats the older, layered `button` rules without touching the other tabs.
+   ─────────────────────────────────────────────────────────────────────────── */
+.bc-btn.bc-btn {
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 38px;
+  min-width: 0;
+  padding: 0 18px;
+  border: 1px solid rgba(100, 116, 139, 0.32);
+  border-radius: 999px;
+  background: #fffdfb;
+  color: #172033;
+  font: inherit;
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  box-shadow: none;
+  animation: none;
+  transition: background-color 0.15s, border-color 0.15s, box-shadow 0.15s, transform 0.08s, color 0.15s;
+}
+
+.bc-btn.bc-btn:hover:not(:disabled) {
+  background: #ffffff;
+  border-color: rgba(100, 116, 139, 0.6);
+  box-shadow: 0 3px 8px -4px rgba(60, 40, 20, 0.35);
+}
+
+.bc-btn.bc-btn:active:not(:disabled) {
+  transform: translateY(1px);
+  box-shadow: none;
+}
+
+.bc-btn.bc-btn:focus-visible {
+  outline: 2px solid rgba(37, 99, 235, 0.55);
+  outline-offset: 2px;
+}
+
+.bc-btn.bc-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  box-shadow: none;
+  transform: none;
+}
+
+.bc-btn.bc-btn--primary {
+  border-color: rgba(29, 78, 216, 0.46);
+  background: linear-gradient(180deg, #3b82f6 0%, #2563eb 100%);
+  color: #f8fafc;
+  box-shadow: 0 9px 20px -12px rgba(37, 99, 235, 0.9);
+}
+
+.bc-btn.bc-btn--primary:hover:not(:disabled) {
+  background: linear-gradient(180deg, #4b8df8 0%, #2d6df0 100%);
+  border-color: rgba(29, 78, 216, 0.6);
+  box-shadow: 0 11px 22px -12px rgba(37, 99, 235, 0.95);
+}
+
+.bc-btn.bc-btn--danger {
+  border-color: rgba(185, 28, 28, 0.5);
+  background: linear-gradient(180deg, #e0412f 0%, #c92a1d 100%);
+  color: #fff;
+  box-shadow: 0 9px 20px -12px rgba(201, 42, 29, 0.85);
+}
+
+.bc-btn.bc-btn--danger:hover:not(:disabled) {
+  background: linear-gradient(180deg, #e8503e 0%, #d2321f 100%);
+  border-color: rgba(185, 28, 28, 0.65);
+  box-shadow: 0 11px 22px -12px rgba(201, 42, 29, 0.95);
+}
+
+.bc-btn.bc-btn--danger-outline {
+  border-color: rgba(196, 71, 47, 0.4);
+  color: #c4472f;
+}
+
+.bc-btn.bc-btn--danger-outline:hover:not(:disabled) {
+  background: rgba(196, 71, 47, 0.08);
+  border-color: rgba(196, 71, 47, 0.7);
+}
+
+/* Segmented switch (即時 / 紀錄): the same pill shape and height as the buttons. */
+.bc-segmented {
+  display: inline-flex;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 999px;
+  background: rgba(100, 116, 139, 0.14);
+}
+
+.bc-segmented button.bc-segmented-option {
+  height: 32px;
+  min-width: 72px;
+  padding: 0 18px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: #172033;
+  font: inherit;
+  font-size: 13.5px;
+  font-weight: 600;
+  cursor: pointer;
+  box-shadow: none;
+  transition: background-color 0.15s, box-shadow 0.15s, color 0.15s;
+}
+
+.bc-segmented button.bc-segmented-option:hover:not(.active) {
+  background: rgba(255, 255, 255, 0.55);
+}
+
+.bc-segmented button.bc-segmented-option.active {
+  background: #ffffff;
+  box-shadow: 0 1px 3px rgba(60, 40, 20, 0.2);
+}
+
+.bc-segmented button.bc-segmented-option:focus-visible {
+  outline: 2px solid rgba(37, 99, 235, 0.55);
+  outline-offset: 1px;
+}
+
+/* Dropdowns and the search box share the button's height, shape and focus ring. */
+select.bc-select.bc-select {
+  appearance: none;
+  -webkit-appearance: none;
+  box-sizing: border-box;
+  height: 38px;
+  min-width: 112px;
+  width: auto;
+  padding: 0 34px 0 16px;
+  border: 1px solid rgba(100, 116, 139, 0.32);
+  border-radius: 999px;
+  background-color: #fffdfb;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%238b7a64' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 14px center;
+  color: #172033;
+  font: inherit;
+  font-size: 13.5px;
+  font-weight: 600;
+  box-shadow: none;
+  cursor: pointer;
+}
+
+select.bc-select.bc-select:hover:not(:disabled) {
+  border-color: rgba(100, 116, 139, 0.6);
+}
+
+select.bc-select.bc-select:focus-visible {
+  outline: 2px solid rgba(37, 99, 235, 0.55);
+  outline-offset: 2px;
+}
+
+/* A menu glued to its action button reads as one control. */
+.bc-btn-group {
+  display: inline-flex;
+  align-items: stretch;
+}
+
+.bc-btn-group > select.bc-select.bc-select {
+  border-radius: 999px 0 0 999px;
+}
+
+.bc-btn-group > .bc-btn.bc-btn {
+  margin-left: -1px;
+  border-radius: 0 999px 999px 0;
+}
+
+input.bc-input.bc-input {
+  box-sizing: border-box;
+  height: 38px;
+  min-width: 200px;
+  padding: 0 16px;
+  border: 1px solid rgba(100, 116, 139, 0.32);
+  border-radius: 999px;
+  background: #fffdfb;
+  color: #172033;
+  font: inherit;
+  font-size: 13.5px;
+  box-shadow: none;
+}
+
+input.bc-input.bc-input:hover {
+  border-color: rgba(100, 116, 139, 0.6);
+}
+
+input.bc-input.bc-input:focus-visible {
+  outline: 2px solid rgba(37, 99, 235, 0.55);
+  outline-offset: 2px;
+}
+
+.va-footer-actions .bc-btn.bc-btn {
+  min-width: 104px;
+}
+
+.bc-btn-group > .bc-btn.bc-btn {
+  min-width: 72px;
+}
+
+.va-meeting-live > .va-meeting-empty:only-child {
+  margin: auto 0;
+}
+
+/* Insights stand alone across the full width, like the transcript above them. */
+.va-meeting-insights-card {
+  grid-column: 1 / -1;
+}
+
+.va-meeting-settings-columns {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px;
+  align-items: start;
+}
+
+.va-meeting-settings-column {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+
+@media (max-width: 1100px) {
+  .va-meeting-settings-columns,
+  .va-meeting-insight-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* Speaker chips: the voices heard so far; click one to rename it. */
+.va-meeting-speakers {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 0 20px 12px;
+}
+
+.va-meeting-speakers-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: rgba(23, 32, 51, 0.6);
+}
+
+.va-meeting-speaker-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 12px;
+  border: 1px solid rgba(100, 116, 139, 0.32);
+  border-radius: 999px;
+  background: rgba(219, 234, 254, 0.7);
+  color: #1e3a8a;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.15s, border-color 0.15s;
+}
+
+.va-meeting-speaker-chip-remote {
+  background: rgba(255, 237, 213, 0.8);
+  color: #9a3412;
+}
+
+.va-meeting-speaker-chip:hover {
+  border-color: rgba(100, 116, 139, 0.65);
+}
+
+.va-meeting-speaker-chip:focus-visible {
+  outline: 2px solid rgba(37, 99, 235, 0.55);
+  outline-offset: 2px;
+}
+
+.va-meeting-speaker-chip-count {
+  min-width: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.75);
+  font-size: 11px;
+  line-height: 18px;
+  text-align: center;
+}
+
+.va-meeting-speaker-edit {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.va-meeting-speaker-edit .va-meeting-speaker-input {
+  min-width: 220px;
+}
+
+.va-meeting-speaker-edit .va-meeting-speaker-save.bc-btn.bc-btn {
+  height: 34px;
+  padding: 0 14px;
+}
+
+/* 修正記憶 spans the width: recent dictations on the left, what has been learned on the right. */
+.dictation-memory-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+  gap: 24px;
+  align-items: start;
+}
+
+.dictation-memory-section {
+  min-width: 0;
+}
+
+.dictation-memory-heading {
+  margin: 0 0 10px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--color-text-strong);
+}
+
+@media (max-width: 1100px) {
+  .dictation-memory-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* Shown across the top of the dictation tab while the hotkey or auto-paste cannot work. */
+.va-permission-banner {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 20px;
+  padding: 16px 20px;
+  border-color: rgba(217, 119, 6, 0.45);
+  background: rgba(255, 247, 237, 0.95);
+}
+
+.va-permission-banner-copy {
+  flex: 1 1 360px;
+  min-width: 0;
+}
+
+.va-permission-banner-copy strong {
+  color: #9a3412;
+  font-size: 14px;
+}
+
+.va-permission-banner-copy p {
+  margin: 6px 0 0;
+  color: rgba(23, 32, 51, 0.72);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.va-permission-banner-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.va-top-pill.va-top-pill-warn {
+  background: rgba(255, 237, 213, 0.95);
+  border-color: rgba(217, 119, 6, 0.5);
+  color: #9a3412;
+}
+
+.va-permission-targets {
+  display: grid;
+  gap: 8px;
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.va-permission-targets li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  font-size: 12.5px;
+}
+
+.va-permission-targets code {
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: rgba(23, 32, 51, 0.06);
+  font-size: 12px;
+  word-break: break-all;
+}
+
+.va-permission-banner-copy p strong {
+  display: inline;
+  margin-right: 4px;
+  font-size: 12.5px;
+}

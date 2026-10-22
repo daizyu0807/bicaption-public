@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { buildDictationVocabularyFields } from '../electron/dictation-session-fields.js';
+import { buildDictationVocabularyFields, buildMeetingDictionaryField } from '../electron/dictation-session-fields.js';
 
 const settings = {
   dictationInitialPromptText: 'Claude, Linear',
@@ -45,4 +45,22 @@ test('both the main-process and renderer builders spread the shared vocabulary f
 test('without the Apple polish the final text still gets rule-based question marks', () => {
   const main = readFileSync(new URL('../electron/main.ts', import.meta.url), 'utf8');
   assert.match(main, /if \(!settings\.dictationAppleIntelligenceEnabled\) \{[\s\S]*?applyQuestionMarks\(event\.finalText \|\| event\.literalTranscript\)/);
+});
+
+test('the meeting dictionary needs the dictionary and the meeting toggle, and has its own field', () => {
+  const on = { dictationDictionaryEnabled: true, dictationDictionaryText: '預算 <= 日算', meetingApplyDictionary: true };
+  assert.equal(buildMeetingDictionaryField(on), '預算 <= 日算');
+  assert.equal(buildMeetingDictionaryField({ ...on, meetingApplyDictionary: false }), undefined);
+  assert.equal(buildMeetingDictionaryField({ ...on, dictationDictionaryEnabled: false }), undefined);
+  assert.equal(buildMeetingDictionaryField({ ...on, dictationDictionaryText: '  \n ' }), undefined);
+  // The dictation vocabulary fields stay empty for meetings: the dictionary must not leak into recognition hints.
+  assert.equal(buildDictationVocabularyFields({ ...on, dictationInitialPromptText: '', dictationHotwords: '' }, 'meeting').dictationDictionaryText, undefined);
+});
+
+test('both session builders send the meeting dictionary only for meeting sessions', () => {
+  const main = readFileSync(new URL('../electron/main.ts', import.meta.url), 'utf8');
+  const app = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
+  for (const source of [main, app]) {
+    assert.match(source, /meetingDictionaryText: isMeeting \? buildMeetingDictionaryField\(settings\) : undefined/);
+  }
 });

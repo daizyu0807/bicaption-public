@@ -18,3 +18,15 @@ export function buildDictationVocabularyFields(
     dictationHotwords: settings.dictationHotwords,
   };
 }
+
+/**
+ * The personal dictionary a meeting session corrects its text with. It travels in its own field, not the dictation
+ * vocabulary fields, so recognition hints for other engines and modes are unchanged. Empty when the dictionary or the
+ * meeting toggle is off.
+ */
+export function buildMeetingDictionaryField(
+  settings: Pick<AppSettings, 'dictationDictionaryEnabled' | 'dictationDictionaryText' | 'meetingApplyDictionary'>,
+): string | undefined {
+  const text = settings.dictationDictionaryText?.trim();
+  return settings.dictationDictionaryEnabled && settings.meetingApplyDictionary !== false && text ? settings.dictationDictionaryText : undefined;
+}

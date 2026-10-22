@@ -15,14 +15,14 @@ test('a settings file naming an engine with no option anywhere is moved to a sel
   }
 });
 
-test('the downloader only knows models that have an option in the app', () => {
+test('the downloader only knows models that have an option or a setting in the app', () => {
   const downloader = read('../electron/model-downloader.ts');
   for (const trial of ['whisper-tiny', 'whisper-small', 'zipformer', 'whisper-large-v3-turbo', 'mlxWhisper', 'DEFAULT_MLX_WHISPER_MODEL']) {
     assert.ok(!downloader.includes(trial), `${trial} must not be downloaded or tracked`);
   }
   const map = downloader.match(/MODEL_MAP[\s\S]*?\n  \};/)?.[0] ?? '';
   const keys = [...map.matchAll(/^\s+'?([a-z0-9-]+)'?: \{/gm)].map((m) => m[1]).filter((k) => k !== 'dir');
-  assert.deepEqual(keys.sort(), ['breeze-asr-25', 'breeze-gguf', 'qwen3-asr', 'sensevoice', 'vad']);
+  assert.deepEqual(keys.sort(), ['breeze-asr-25', 'breeze-gguf', 'qwen3-asr', 'sensevoice', 'speaker', 'vad']);
 });
 
 test('every downloadable model is selectable in at least one feature', () => {

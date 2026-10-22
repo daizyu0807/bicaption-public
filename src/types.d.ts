@@ -1,11 +1,12 @@
-import type { AppSettings, CaptionConfig, DictationHotkeyBinding, DictationHotkeyEvent, DictationLearningRecord, DictationOutputStatusEvent, MeetingCopilotInsightsRequest, MeetingCopilotInsightsResult, MeetingEnrollSpeakerRequest, MeetingEnrollSpeakerResult, MeetingNotesRequest, MeetingNotesResult, MeetingReportRequest, MeetingReportResult, ModelDownloadProgress, ModelStatus, OverlayBounds, SessionUpdatePayload, SidecarEvent } from '../electron/types.js';
+import type { AppSettings, CaptionConfig, DictationCorrectionOutcome, DictationCorrectionPair, DictationHotkeyBinding, DictationHotkeyEvent, DictationLearningRecord, DictationOutputStatusEvent, DictationStoredCorrection, MeetingCopilotInsightsRequest, MeetingCopilotInsightsResult, MeetingEnrollSpeakerRequest, MeetingEnrollSpeakerResult, MeetingNotesRequest, MeetingNotesResult, MeetingReportRequest, MeetingReportResult, ModelDownloadProgress, ModelStatus, OverlayBounds, SessionUpdatePayload, SidecarEvent } from '../electron/types.js';
 
 type SubscribeMap = {
   'sidecar:event': SidecarEvent;
   'dictation:hotkey-event': DictationHotkeyEvent;
   'dictation:output-status': DictationOutputStatusEvent;
   'dictation:starting': Record<string, never>;
-  'overlay:mode': { mode: 'hidden' | 'subtitle' | 'dictation' | 'preview' };
+  'overlay:mode': { mode: 'hidden' | 'subtitle' | 'meeting' | 'dictation' | 'preview' };
+  'overlay:visible': { visible: boolean };
   'settings:changed': AppSettings;
   'models:progress': ModelDownloadProgress;
   'models:done': ModelStatus;
@@ -18,9 +19,14 @@ declare global {
       loadSettings(): Promise<AppSettings>;
       saveSettings(partial: Partial<AppSettings>): Promise<AppSettings>;
       listDictationLearningRecords(): Promise<DictationLearningRecord[]>;
+      submitDictationCorrection(recordId: string, correctedText: string): Promise<DictationCorrectionOutcome>;
+      listDictationCorrections(): Promise<DictationStoredCorrection[]>;
+      removeDictationCorrection(pair: DictationCorrectionPair): Promise<{ corrections: DictationStoredCorrection[]; settings: AppSettings }>;
       addDictationInitialPromptTerm(term: string): Promise<AppSettings>;
       startSession(config: CaptionConfig): Promise<{ ok: boolean }>;
       updateSession(payload: SessionUpdatePayload): Promise<{ ok: boolean }>;
+      pauseSession(): Promise<{ ok: boolean }>;
+      resumeSession(): Promise<{ ok: boolean }>;
       stopSession(): Promise<{ ok: boolean }>;
       listDevices(): Promise<Array<{ id: string; label: string; kind: string }>>;
       showSettings(): Promise<{ ok: boolean }>;
@@ -32,7 +38,8 @@ declare global {
       setOverlayPosition(x: number, y: number): Promise<void>;
       getOverlayBounds(): Promise<OverlayBounds>;
       setOverlayBounds(bounds: Partial<OverlayBounds>): Promise<OverlayBounds>;
-      getOverlayMode(): Promise<{ mode: 'hidden' | 'subtitle' | 'dictation' | 'preview' }>;
+      getOverlayMode(): Promise<{ mode: 'hidden' | 'subtitle' | 'meeting' | 'dictation' | 'preview' }>;
+      getOverlayVisible(): Promise<{ visible: boolean }>;
       showOverlay(): Promise<{ ok: boolean }>;
       hideOverlay(): Promise<{ ok: boolean }>;
       chooseSaveDirectory(): Promise<string | null>;
@@ -50,6 +57,8 @@ declare global {
       checkAccessibilityPermission(): Promise<{ trusted: boolean; status: string }>;
       requestAccessibilityPermission(): Promise<{ trusted: boolean; status: string }>;
       openAccessibilitySettings(): Promise<{ ok: boolean }>;
+      getPermissionTargets(): Promise<{ app: { name: string; path: string } | null; helper: { name: string; path: string } | null }>;
+      revealPermissionTarget(which: 'app' | 'helper'): Promise<{ ok: boolean }>;
       checkInputMonitoringPermission(): Promise<{ trusted: boolean; available: boolean; detail?: string }>;
       requestInputMonitoringPermission(): Promise<{ trusted: boolean; available: boolean; detail?: string }>;
       openInputMonitoringSettings(): Promise<{ ok: boolean }>;
