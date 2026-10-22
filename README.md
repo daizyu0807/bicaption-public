@@ -78,7 +78,7 @@ Apple 智慧潤飾需要支援 Apple 智慧功能的 macOS 26 以上環境，只
 
 ### 更新
 
-點 menubar 的 **檢查更新**，發現新版後按「前往下載」，會開啟本公開 repo 的 Release。下載後退出舊版，再將新版覆蓋到「應用程式」。**目前採手動安裝，不會在 App 內自動下載、安裝或重啟。**
+點 menubar 的 **檢查更新**。0.1.13 起，若新版與目前安裝的版本使用同一張簽章憑證、安裝位置可寫入、且沒有進行中的字幕、會議或聽寫，會多出「立即更新」：按下後 App 才會下載、驗證雜湊與簽章、替換並重新開啟，不會在背景自行安裝。不符合條件時（例如從 0.1.12 或更早版本升級），只提供「前往下載」，開啟本公開 repo 的 Release，下載後退出舊版，再將新版覆蓋到「應用程式」。
 
 ad-hoc 簽章更新後可能需要重新授權。若已勾選卻無法收音或使用快捷鍵，先退出 BiCaption，在系統設定中只移除 BiCaption 的相關舊授權，再開啟新版重新允許。保留其他 App 權限；不要全域重置，也不要授權 `release/` 裡的暫存 App。
 
@@ -137,7 +137,7 @@ Derived from the network calls in the code. BiCaption has no servers of its own,
 
 Microphone capture needs microphone access; system audio needs Screen & System Audio Recording access. SFSpeechRecognizer uses Speech Recognition permission. Global dictation hotkeys and auto-paste optionally need Input Monitoring and Accessibility. Translation language packs are downloads, not extra privacy permissions.
 
-Use **Check for Updates** in the menu bar to find a newer public Release. The button opens the download page; quit the old app and manually replace it in Applications. In-app automatic download, installation, and restart are not implemented.
+Use **Check for Updates** in the menu bar. Since 0.1.13, if the new build is signed with the same certificate as the installed one, the install location is writable, and no caption, meeting or dictation is running, an **Update Now** (立即更新) button appears: only after you press it does the app download the update, verify its checksum and signature, replace itself and relaunch. Nothing is installed in the background. When these conditions are not met (for example when upgrading from 0.1.12 or earlier), only **Go to Download** (前往下載) is offered; it opens the public Release page, and you quit the old app and replace it in Applications manually.
 
 An ad-hoc signed update may require fresh permissions. If an existing checkmark does not work, quit BiCaption and remove only its affected entries in System Settings before granting them again. Keep other apps’ permissions intact. Grant access to the installed Applications copy, not a temporary build. Export unsaved meeting content before updating.
 
