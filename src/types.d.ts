@@ -1,4 +1,4 @@
-import type { AppSettings, CaptionConfig, DictationCorrectionOutcome, DictationCorrectionPair, DictationHotkeyBinding, DictationHotkeyEvent, DictationLearningRecord, DictationOutputStatusEvent, DictationStoredCorrection, MeetingCopilotInsightsRequest, MeetingCopilotInsightsResult, MeetingEnrollSpeakerRequest, MeetingEnrollSpeakerResult, MeetingNotesRequest, MeetingNotesResult, MeetingReportRequest, MeetingReportResult, ModelDownloadProgress, ModelStatus, OverlayBounds, SessionUpdatePayload, SidecarEvent } from '../electron/types.js';
+import type { AppSettings, CaptionConfig, DictationCorrectionOutcome, DictationCorrectionPair, DictationHotkeyBinding, DictationHotkeyEvent, DictationLearningRecord, DictationOutputStatusEvent, DictationStoredCorrection, MeetingCopilotInsightsRequest, MeetingCopilotInsightsResult, MeetingEnrollSpeakerRequest, MeetingEnrollSpeakerResult, MeetingFullNotesRequest, MeetingFullNotesResult, MeetingNotesRequest, MeetingNotesResult, MeetingRetranscribeResult, MeetingReportRequest, MeetingReportResult, ModelDownloadProgress, ModelStatus, OverlayBounds, SessionUpdatePayload, SidecarEvent } from '../electron/types.js';
 
 type SubscribeMap = {
   'sidecar:event': SidecarEvent;
@@ -11,6 +11,7 @@ type SubscribeMap = {
   'models:progress': ModelDownloadProgress;
   'models:done': ModelStatus;
   'models:error': string;
+  'meeting:retranscribe-progress': number;
 };
 
 declare global {
@@ -21,6 +22,7 @@ declare global {
       listDictationLearningRecords(): Promise<DictationLearningRecord[]>;
       submitDictationCorrection(recordId: string, correctedText: string): Promise<DictationCorrectionOutcome>;
       listDictationCorrections(): Promise<DictationStoredCorrection[]>;
+      confirmDictationCorrection(pair: DictationCorrectionPair): Promise<{ added: boolean; reason?: 'duplicate' | 'conflict'; corrections: DictationStoredCorrection[]; settings: AppSettings }>;
       removeDictationCorrection(pair: DictationCorrectionPair): Promise<{ corrections: DictationStoredCorrection[]; settings: AppSettings }>;
       addDictationInitialPromptTerm(term: string): Promise<AppSettings>;
       startSession(config: CaptionConfig): Promise<{ ok: boolean }>;
@@ -69,9 +71,15 @@ declare global {
       stopDictationHotkeyTest(): Promise<{ ok: boolean }>;
       confirmDictation(): Promise<{ ok: boolean }>;
       cancelDictation(): Promise<{ ok: boolean }>;
+      dismissDictation(): Promise<{ ok: boolean }>;
       deleteModel(modelKey: string): Promise<ModelStatus>;
+      deleteRetiredModels(): Promise<ModelStatus>;
       enrollMeetingLocalSpeaker(request: MeetingEnrollSpeakerRequest): Promise<MeetingEnrollSpeakerResult>;
       generateMeetingCopilotInsights(request: MeetingCopilotInsightsRequest): Promise<MeetingCopilotInsightsResult>;
+      retranscribeMeeting(transcriptPath?: string): Promise<MeetingRetranscribeResult>;
+      cancelRetranscribeMeeting(): Promise<void>;
+      warmMeetingNotes(request: MeetingFullNotesRequest): Promise<number>;
+      generateMeetingFullNotes(request: MeetingFullNotesRequest): Promise<MeetingFullNotesResult>;
       generateMeetingNotes(request: MeetingNotesRequest): Promise<MeetingNotesResult>;
       exportMeetingReport(request: MeetingReportRequest): Promise<MeetingReportResult>;
       subscribe<K extends keyof SubscribeMap>(

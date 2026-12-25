@@ -3,11 +3,14 @@ import { prepareAppleTranslation } from './apple-translation.js';
 import { mergeCommaSeparatedTerms } from './dictation-terms.js';
 import { polishDictationText, prewarmAppleIntelligence, runAppleIntelligence } from './apple-intelligence.js';
 import { generateNativeMeetingInsights } from './meeting-insights.js';
+import { cancelRetranscribe, isRetranscribing, pickRetranscribeEngine, retranscribeMeeting, RETRANSCRIBE_NEEDS_MODEL, type RetranscribeCommand } from './meeting-retranscribe.js';
+import { FALLBACK_CONTEXT, generateMeetingNotes, NOTES_CALL_TIMEOUT_MS, warmNotesParts, type CachedPart } from './meeting-notes.js';
 import { getAppleIntelligencePath } from './paths.js';
+import { appendTrace, privateText } from './trace-log.js';
 import { compareVersions, decideInstall, normalizeVersion, pickUpdateAssets, resolveReleaseApiUrl, RELEASE_API_URL, type ReleaseAsset } from './update-core.js';
 import { appBundleFromExecPath, canWriteInstallDir, prepareUpdate, readLeafHash, startReplacement } from './updater.js';
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, Tray, nativeImage, screen, shell, systemPreferences } from 'electron';
-import type { MessageBoxOptions } from 'electron';
+import type { MenuItemConstructorOptions, MessageBoxOptions } from 'electron';
 import { execFile, execFileSync } from 'node:child_process';
 import { appendFileSync, closeSync, existsSync, mkdirSync, open as fsOpenAsync, openSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs';
 import { execSync } from 'node:child_process';
@@ -21,15 +24,17 @@ import { getActivateBehavior } from './activate-behavior.js';
 import { permissionTargets } from './permission-targets.js';
 import { getTrayImagePreferenceOrder } from './tray-strategy.js';
 import { shouldHideDockForTray, shouldKeepDockVisibleWithoutTray } from './tray-startup.js';
-import { loadSettings, saveSettings } from './settings.js';
+import { loadSettings, migratePrunedEngineSettings, saveSettings } from './settings.js';
 import { buildDictationVocabularyFields, buildMeetingDictionaryField } from './dictation-session-fields.js';
 import { applyQuestionMarks } from './dictation-punctuation.js';
 import { deliverDictationOutput, type PasteBlockReason } from './dictation-output.js';
+import { buildRecentDictationItems } from './dictation-recent.js';
+import { classifyDictationRelease, DICTATION_RELEASE_TAIL_MS } from './dictation-release.js';
 import { ModelDownloader, SPEAKER_MODEL_FILE } from './model-downloader.js';
 import { appendDictationLearningRecord, listDictationLearningRecords, setDictationLearningCorrectedText } from './dictation-learning.js';
-import { forgetCorrection, listCorrections, removeDictionaryRule, submitCorrection } from './dictation-corrections.js';
+import { confirmCorrection, forgetCorrection, listCorrections, removeDictionaryRule, submitCorrection } from './dictation-corrections.js';
 import { getAppleSttCommand, getAppleSttHelperAppPath, getDebugTracePath, getDictationCorrectionsPath, getDictationLearningHistoryPath, getSidecarCommand, getGlobalHotkeyCommand, getManagedHuggingFaceHome, getModelDir, getSpawnCwd } from './paths.js';
-import type { AppSettings, CaptionConfig, DictationCorrectionOutcome, DictationCorrectionPair, DictationFinalEvent, DictationHotkeyBinding, DictationHotkeyEvent, DictationLearningRecord, DictationOutputAction, DictationOutputStatusEvent, MeetingCopilotInsightsRequest, MeetingCopilotInsightsResult, MeetingEnrollSpeakerRequest, MeetingEnrollSpeakerResult, MeetingNotesRequest, MeetingNotesResult, MeetingReportRequest, MeetingReportResult, ModelDownloadProgress, OverlayBounds, SessionMode, SidecarEvent } from './types.js';
+import type { AppSettings, CaptionConfig, DictationCorrectionOutcome, DictationCorrectionPair, DictationFinalEvent, DictationHotkeyBinding, DictationHotkeyEvent, DictationLearningRecord, DictationOutputAction, DictationOutputStatusEvent, MeetingCopilotInsightsRequest, MeetingCopilotInsightsResult, MeetingEnrollSpeakerRequest, MeetingEnrollSpeakerResult, MeetingFullNotesRequest, MeetingFullNotesResult, MeetingNotesRequest, MeetingRetranscribeResult, MeetingNotesResult, MeetingReportRequest, MeetingReportResult, ModelDownloadProgress, OverlayBounds, SessionMode, SidecarEvent } from './types.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const isDev = Boolean(process.env.VITE_DEV_SERVER_URL);
@@ -52,16 +57,29 @@ let sessionTransitionPromise: Promise<void> | null = null;
 let hotkeyListenerMode: 'dictation' | 'test' | 'idle' = 'idle';
 let pendingDictationStop = false;
 let dictationHotkeyPressed = false;
-let dictationFinalInProgress = false;
+/** The press (its start token) that has been let go or confirmed; a session not yet started for it must not start. */
+let dictationReleasedToken = 0;
+// The take whose final result is being polished or pasted; the hotkey waits for it unless the X drops it.
+let finalizingDictationSessionId: string | null = null;
+// The take that was released and is waiting for the recogniser to finish.
+let stoppingDictationSessionId: string | null = null;
 const deliveredDictationFinalSessions = new Set<string>();
 let dictationResultNeedsReading = false;
 // Sessions the user discarded with the on-screen X; late events from them must not bring the overlay back or paste.
 const cancelledDictationSessions = new Set<string>();
+const orphanedDictationSessions = new Set<string>();
 let dictationOverlaySuppressed = false;
 let dictationStartToken = 0;
+// Presses up to this token were dropped (X or accidental tap): they must not record or reopen the overlay.
+let dictationCancelledToken = 0;
+// The press that started the active dictation session.
+let activeDictationToken = 0;
 let dictationSnapshotPending = false;
 const DICTATION_SNAPSHOT_OVERLAY_TIMEOUT_MS = 700;
 let dictationHotkeyDownAtMs: number | null = null;
+// Physical key times, kept until the release is handled: hotkey-to-streaming latency clears the one above.
+let dictationPhysicalDownAtMs: number | null = null;
+let dictationPhysicalUpAtMs: number | null = null;
 let dictationStartedByHotkeyAtMs: number | null = null;
 let dictationModifierOnlyStartTimeout: NodeJS.Timeout | null = null;
 let dictationStartedAtMs: number | null = null;
@@ -94,10 +112,10 @@ const MIN_SUBTITLE_OVERLAY_WIDTH = 420;
 const MIN_SUBTITLE_OVERLAY_HEIGHT = 140;
 const DICTATION_OVERLAY_SIZE = 56;
 const DICTATION_OVERLAY_WIDTH = 288;
-const DICTATION_WARNING_VISIBLE_MS = 5000;
+const DICTATION_WARNING_VISIBLE_MS = 2500;
 // A modifier-only hotkey (Ctrl, Fn) waits this long to tell dictation apart from a shortcut such as Ctrl+C. Speech before
 // the microphone opens is lost, so keep it short; override for tuning with BICAPTION_DICTATION_MODIFIER_START_MS.
-const DICTATION_MODIFIER_ONLY_START_DELAY_MS = Math.max(0, Number(process.env.BICAPTION_DICTATION_MODIFIER_START_MS ?? 100) || 0);
+const DICTATION_MODIFIER_ONLY_START_DELAY_MS = Math.max(0, Number(process.env.BICAPTION_DICTATION_MODIFIER_START_MS ?? 30) || 0);
 const TRAY_ICON_SIZE = 20;
 
 const bridge = new SidecarBridge();
@@ -115,13 +133,7 @@ function isRecoverableGroqWhisperQuotaError(event: SidecarEvent): event is Extra
     && event.code === 'groq_whisper_quota_exceeded';
 }
 
-function isRecoverableBreezeAsrError(event: SidecarEvent): event is Extract<SidecarEvent, { type: 'error' }> {
-  return event.type === 'error'
-    && event.mode === 'dictation'
-    && (event.code === 'breeze_asr_unavailable' || event.code === 'breeze_asr_failed');
-}
-
-function fallbackDictationSttToAppleStt(expectedModel: 'groq-whisper' | 'breeze-asr-25') {
+function fallbackDictationSttToAppleStt(expectedModel: 'groq-whisper') {
   const settings = loadSettings();
   if (settings.dictationSttModel !== expectedModel) {
     return false;
@@ -135,12 +147,7 @@ function fallbackDictationSttToAppleStt(expectedModel: 'groq-whisper' | 'breeze-
 }
 
 function traceMain(message: string) {
-  try {
-    mkdirSync(dirname(tracePath), { recursive: true });
-    appendFileSync(tracePath, `${new Date().toISOString()} [electron-main] ${message}\n`, 'utf-8');
-  } catch {
-    // Ignore trace write failures.
-  }
+  appendTrace(tracePath, `${new Date().toISOString()} [electron-main] ${message}`);
 }
 
 function traceMainVerbose(message: string) {
@@ -379,6 +386,70 @@ function buildMeetingNotesPrompt(transcript: string, request: MeetingNotesReques
 async function runMeetingCopilotInsights(request: MeetingCopilotInsightsRequest): Promise<MeetingCopilotInsightsResult> {
   return generateNativeMeetingInsights(request,
     nativeRequest => runAppleIntelligence(getAppleIntelligencePath(), nativeRequest, 20_000));
+}
+
+function retranscribeCommand(): RetranscribeCommand {
+  // The same environment the live sidecar gets: without the model directory a packaged build cannot find its models.
+  const env: Record<string, string> = { PYTHONUNBUFFERED: '1', BICAPTION_MODEL_DIR: getModelDir() };
+  const cwd = getSpawnCwd();
+  // The offline pass converts to Traditional Chinese under the same language settings as a live meeting.
+  const { meetingSourceLang, meetingTargetLang } = loadSettings();
+  const { teaAsr, breezeGguf } = modelDownloader.checkStatus();
+  const engine = pickRetranscribeEngine({ teaAsr, breezeGguf });
+  if (!engine) throw new Error(RETRANSCRIBE_NEEDS_MODEL);
+  const languages = ['--source-lang', meetingSourceLang, '--target-lang', meetingTargetLang, '--engine', engine];
+  if (isPackaged) return { command: join(process.resourcesPath!, 'sidecar', 'bicaption-sidecar'), args: languages, env, cwd, engine, sourceLang: meetingSourceLang };
+  const venvPython = join(projectRoot, '.venv', 'bin', 'python');
+  const experimental = join(app.getPath('home'), 'sandbox', 'asr-bench', 'pp');
+  // The dev venv does not carry transcribe-cpp (the packaged sidecar bundles it); the sandbox copy stands in when present.
+  return {
+    command: '/usr/bin/arch',
+    args: ['-arm64', existsSync(venvPython) ? venvPython : 'python3', join(projectRoot, 'python', 'sidecar.py'), ...languages],
+    env: { ...env, ...(existsSync(experimental) ? { PYTHONPATH: experimental } : {}) },
+    cwd,
+    engine,
+    sourceLang: meetingSourceLang,
+  };
+}
+
+async function runMeetingRetranscribe(requestedPath?: string): Promise<MeetingRetranscribeResult> {
+  if (activeSessionMode || finalizingDictationSessionId) throw new Error('錄音進行中，等這一場結束後再重轉（兩者共用運算資源）。');
+  if (isRetranscribing()) throw new Error('已有一份重轉進行中。');
+  const transcriptPath = requestedPath && requestedPath.endsWith('_meeting.md') && existsSync(requestedPath) ? requestedPath : getLatestMeetingTranscriptPath();
+  if (!transcriptPath) throw new Error('找不到會議逐字稿。請先開啟「儲存逐字稿」並完成一場會議。');
+  return retranscribeMeeting(transcriptPath, retranscribeCommand(), fraction => sendToWindows('meeting:retranscribe-progress', fraction));
+}
+
+let appleContextSize: number | null = null;
+/** Parts of the running meeting summarised ahead of time (settings.meetingLiveNotes); reused by the final notes. */
+const notesPartCache: CachedPart[] = [];
+let notesBusy = false;
+
+async function notesRun() {
+  const helper = getAppleIntelligencePath();
+  if (appleContextSize === null) {
+    const status = await runAppleIntelligence(helper, undefined, 10_000);
+    // Only a real answer is remembered; a failed status must not pin the small fallback for the whole run.
+    if (status.status === 'available' && status.contextSize) appleContextSize = status.contextSize;
+  }
+  return {
+    contextSize: appleContextSize ?? FALLBACK_CONTEXT,
+    cache: notesPartCache,
+    generate: (nativeRequest: Parameters<typeof runAppleIntelligence>[1]) => runAppleIntelligence(helper, nativeRequest, NOTES_CALL_TIMEOUT_MS),
+  };
+}
+
+async function runMeetingFullNotes(request: MeetingFullNotesRequest): Promise<MeetingFullNotesResult> {
+  if (notesBusy) throw new Error('會議記錄正在整理中，請稍候。');
+  notesBusy = true;
+  try { return await generateMeetingNotes(request, await notesRun()); } finally { notesBusy = false; }
+}
+
+/** One part at a time, and never while the notes themselves are being written: the meeting's own work comes first. */
+async function warmMeetingNotes(request: MeetingFullNotesRequest): Promise<number> {
+  if (notesBusy || !loadSettings().meetingLiveNotes) return 0;
+  notesBusy = true;
+  try { return await warmNotesParts(request.transcriptText ?? '', request.targetLang, await notesRun(), 1); } catch { return 0; } finally { notesBusy = false; }
 }
 
 function formatMeetingNotesMarkdown(result: MeetingNotesResult) {
@@ -676,6 +747,7 @@ async function handleDictationFinal(event: SidecarEvent) {
     deliveredDictationFinalSessions.delete(deliveredDictationFinalSessions.values().next().value as string);
   }
   traceMainVerbose(`dictation_final session=${event.sessionId} literal=${event.literalTranscript.length} final=${event.finalText.length}`);
+  const isCancelled = () => cancelledDictationSessions.has(event.sessionId);
   const settings = loadSettings();
   const pasteTarget = pendingDictationPasteTarget;
   const polishingStarted = Date.now();
@@ -703,6 +775,7 @@ async function handleDictationFinal(event: SidecarEvent) {
     const marked = applyQuestionMarks(event.finalText || event.literalTranscript);
     if (marked !== (event.finalText || event.literalTranscript)) event = { ...event, finalText: marked };
   }
+  if (isCancelled()) return;
   // The polish above can take a while; a newer session may have started meanwhile. Its paste target and hotkey
   // state are not ours, so a result from an earlier session is only copied.
   const sessionIsStale = Boolean(activeSessionId) && event.sessionId !== activeSessionId;
@@ -711,6 +784,7 @@ async function handleDictationFinal(event: SidecarEvent) {
     event as DictationFinalEvent,
     settings.dictationSourceLang,
   );
+  rebuildTrayMenu();
   // Tell the overlay the text is ready now, not after the paste: from here until the output status arrives the user
   // is waiting on the paste, which is the real 'outputting' stage.
   sendToWindows('sidecar:event', event);
@@ -729,8 +803,8 @@ async function handleDictationFinal(event: SidecarEvent) {
           : getPasteFallbackDetail(),
       sleep,
       trace: traceMain,
-    }, outputAction, outputText, { stale: sessionIsStale });
-    traceMain(`dictation output action=${outputAction} status=${result.status} detail=${result.detail ?? ''}`);
+    }, outputAction, outputText, { stale: sessionIsStale, isCancelled });
+    if (result.status === 'cancelled' || isCancelled()) return;
     sendToWindows('dictation:output-status', {
       type: 'dictation_output_status',
       action: outputAction,
@@ -1155,6 +1229,110 @@ function runSessionTransition(task: () => Promise<void>) {
   return sessionTransitionPromise;
 }
 
+/** Runs a session change after the ones already in flight, instead of being dropped by runSessionTransition. */
+async function runAfterSessionTransitions(task: () => Promise<void>) {
+  while (sessionTransitionPromise) {
+    await sessionTransitionPromise.catch(() => {});
+  }
+  await runSessionTransition(task);
+}
+
+/**
+ * Throws away the current take (the X, or an accidental tap) at any stage: the overlay closes now, nothing of this
+ * take is pasted or shown later, and the session it started is stopped as soon as it can be.
+ */
+async function abandonDictationTake() {
+  const token = dictationStartToken;
+  const sessionId = activeSessionMode === 'dictation' && activeDictationToken === token ? activeSessionId : null;
+  const taken = stoppingDictationSessionId;
+  for (const id of [sessionId, stoppingDictationSessionId, finalizingDictationSessionId]) {
+    if (id) cancelledDictationSessions.add(id);
+  }
+  stoppingDictationSessionId = null;
+  finalizingDictationSessionId = null;
+  dictationCancelledToken = token;
+  dictationStartToken += 1;
+  clearDictationModifierOnlyStartTimeout();
+  dictationHotkeyPressed = false;
+  dictationOverlaySuppressed = true;
+  dictationSnapshotPending = false;
+  pendingDictationPasteTarget = null;
+  pendingDictationStop = false;
+  pendingDictationCancel = false;
+  dictationPhysicalDownAtMs = null;
+  dictationPhysicalUpAtMs = null;
+  hideDictationOverlayNow();
+  // The X must release the microphone even if the engine is stuck.
+  if (sessionId || taken) bridge.hurryStop();
+  if (!sessionId) return;
+  await runAfterSessionTransitions(async () => {
+    if (activeSessionId !== sessionId) return;
+    await stopActiveSession();
+    clearActiveSession(sessionId);
+  });
+}
+
+/** Recording with no overlay to show for it, or after the take was thrown away. */
+function isOrphanedDictation(sessionId: string) {
+  if (activeSessionMode !== 'dictation' || activeSessionId !== sessionId) return false;
+  if (cancelledDictationSessions.has(sessionId)) return true;
+  // Until the paste target is known the overlay is deliberately not up yet. The app's own record of what the window
+  // shows is used: the system can report a covered window as invisible.
+  return !dictationSnapshotPending && overlayMode !== 'dictation';
+}
+
+/** A dictation nobody can see must not keep the microphone, and its text goes nowhere. */
+function stopOrphanedDictation(sessionId: string) {
+  if (!isOrphanedDictation(sessionId)) return false;
+  if (!orphanedDictationSessions.has(sessionId)) {
+    orphanedDictationSessions.add(sessionId);
+    const wasThrownAway = cancelledDictationSessions.has(sessionId);
+    cancelledDictationSessions.add(sessionId);
+    traceMain(`dictation orphaned session=${sessionId}`);
+    if (!wasThrownAway) { // the user did not ask for this, so say that what they said was not kept
+      dictationHotkeyPressed = false;
+      reportDictationNotStarted(sessionId);
+    }
+    bridge.hurryStop();
+    void runAfterSessionTransitions(async () => {
+      if (activeSessionId !== sessionId) return;
+      await stopActiveSession();
+      clearActiveSession(sessionId);
+    });
+  }
+  return true;
+}
+
+/** True when a caption or meeting event comes from the session that is running now, not one already closed. */
+function isCurrentCaptionSession(mode: 'subtitle' | 'meeting', sessionId: string) {
+  return activeSessionMode === mode && sessionId === activeSessionId;
+}
+
+/** Only the running session may take the window over from a dictation; anything older must leave it alone. */
+function mayHideCaptionWindow(mode: 'subtitle' | 'meeting', sessionId: string) {
+  return overlayMode !== 'dictation' || isCurrentCaptionSession(mode, sessionId);
+}
+
+/** The session that just finished closing hid the overlay window; bring this take's overlay back. */
+function restoreDictationOverlayAfterWait() {
+  if (!dictationSnapshotPending && !dictationOverlaySuppressed) showDictationOverlay();
+}
+
+/** Says that this take was not recorded: the key was let go while an earlier session was still closing, or the
+ *  safeguard above stopped it. */
+function reportDictationNotStarted(sessionId: string = randomUUID()) {
+  showDictationOverlay();
+  sendToWindows('sidecar:event', {
+    type: 'error',
+    mode: 'dictation',
+    sessionId,
+    code: 'dictation_not_started',
+    message: '沒錄到，請再按一次',
+    recoverable: true,
+  } satisfies SidecarEvent);
+  hideDictationOverlaySoon(DICTATION_WARNING_VISIBLE_MS);
+}
+
 async function startDictationFromHotkey() {
   dictationOverlaySuppressed = false;
   // Speaking takes seconds; use that time to load the on-device polish model so releasing the key does not wait for it.
@@ -1168,6 +1346,7 @@ async function startDictationFromHotkey() {
   // microphone and swallowed the first word. It now runs alongside the session start. The overlay is still only
   // shown once the paste target is recorded (or after a short timeout), because showing it first could change focus.
   const startToken = ++dictationStartToken;
+  pendingDictationStop = false;
   dictationStartedByHotkeyAtMs = dictationHotkeyDownAtMs ?? Date.now();
   pendingDictationPasteTarget = null;
   dictationOverlayTarget = null;
@@ -1184,22 +1363,45 @@ async function startDictationFromHotkey() {
     pendingDictationPasteTarget = snapshot;
     dictationOverlayTarget = snapshot;
     traceMain(`dictation focus_snapshot ms=${Date.now() - dictationStartedByHotkeyAtMs!} window=${JSON.stringify(snapshot ? [snapshot.windowX, snapshot.windowY, snapshot.windowWidth, snapshot.windowHeight] : null)} input=${JSON.stringify(snapshot?.inputBounds ?? null)}`);
-    traceMainVerbose(`startDictationFromHotkey captured paste target app=${snapshot?.appName ?? 'none'} window=${snapshot?.windowTitle ?? 'none'}`);
+    traceMainVerbose(`startDictationFromHotkey captured paste target app=${snapshot?.appName ?? 'none'} window=${privateText(snapshot?.windowTitle ?? 'none')}`);
     if (dictationSnapshotPending) {
       revealOverlay();
     } else if (!dictationOverlaySuppressed && overlayMode === 'dictation' && overlayWindow && !overlayWindow.isDestroyed()) {
       overlayWindow.setBounds(getDictationOverlayBounds()); // the timeout already showed it; re-anchor on the real target
     }
   });
-  await runSessionTransition(async () => {
+  // A meeting or an earlier take may still be closing (seconds); this press has to wait for it, not vanish.
+  const waited = Boolean(sessionTransitionPromise);
+  // Closing an earlier session takes seconds and the press can be cancelled or released meanwhile, so this is asked
+  // again after every wait: nothing may start recording for a press that is over.
+  const isPressOver = () => {
+    if (startToken <= dictationCancelledToken || startToken !== dictationStartToken) return true;
+    if (dictationReleasedToken !== startToken) return false;
+    pendingDictationStop = false;
+    dictationSnapshotPending = false;
+    reportDictationNotStarted();
+    return true;
+  };
+  await runAfterSessionTransitions(async () => {
+    if (isPressOver()) return;
     if (activeSessionMode) {
       traceMainVerbose(`startDictationFromHotkey stopping active session=${activeSessionId ?? 'none'}`);
       await stopActiveSession();
+      if (isPressOver()) return;
     }
     const settings = loadSettings();
     const config = buildSessionConfig(settings, 'dictation');
     pendingDictationCancel = false;
     await prepareSession(config);
+    if (isPressOver()) {
+      stopSystemAudioCapture();
+      if (activeSessionId === config.sessionId) clearActiveSession(config.sessionId);
+      return;
+    }
+    activeDictationToken = startToken;
+    pendingDictationPasteTarget ??= dictationOverlayTarget;
+    // Closing the earlier session hides the window, whether this press started the closing or only waited for it.
+    restoreDictationOverlayAfterWait();
     traceMainVerbose(`startDictationFromHotkey startSession session=${config.sessionId}`);
     bridge.startSession(config);
     dictationStartedAtMs = Date.now();
@@ -1213,7 +1415,7 @@ async function startDictationFromHotkey() {
 }
 
 function emitLocalDictationProcessingState() {
-  if (activeSessionMode !== 'dictation' || !activeSessionId) {
+  if (activeSessionMode !== 'dictation' || !activeSessionId || cancelledDictationSessions.has(activeSessionId)) {
     return;
   }
   const event: SidecarEvent = {
@@ -1229,41 +1431,63 @@ function emitLocalDictationProcessingState() {
 
 async function stopDictationFromHotkey() {
   traceMainVerbose(`stopDictationFromHotkey enter pressed=${String(dictationHotkeyPressed)} activeMode=${activeSessionMode ?? 'none'} transition=${String(Boolean(sessionTransitionPromise))}`);
+  const token = dictationStartToken;
+  dictationReleasedToken = token;
+  // An accidental tap closes at once, without waiting for the focus query: its late answer used to reopen the
+  // overlay with no session behind it.
+  if (classifyDictationRelease({
+    pressedAtMs: dictationPhysicalDownAtMs,
+    releasedAtMs: dictationPhysicalUpAtMs ?? Date.now(),
+    cancelled: pendingDictationCancel,
+  }) === 'discard') {
+    traceMain(`dictation discard_short_press session=${activeSessionId ?? 'none'}`);
+    await abandonDictationTake();
+    return;
+  }
   if (sessionTransitionPromise) {
     if (!pendingDictationPasteTarget) {
       pendingDictationPasteTarget = await getFrontmostFocusSnapshotWithRetry();
       traceMainVerbose(
         `stopDictationFromHotkey captured deferred paste target app=${pendingDictationPasteTarget?.appName ?? 'none'} `
-        + `window=${pendingDictationPasteTarget?.windowTitle ?? 'none'} `
+        + `window=${privateText(pendingDictationPasteTarget?.windowTitle ?? 'none')} `
         + `x=${String(pendingDictationPasteTarget?.windowX ?? 'none')} `
         + `y=${String(pendingDictationPasteTarget?.windowY ?? 'none')} `
         + `w=${String(pendingDictationPasteTarget?.windowWidth ?? 'none')} `
         + `h=${String(pendingDictationPasteTarget?.windowHeight ?? 'none')}`,
       );
     }
-    traceMainVerbose('stopDictationFromHotkey deferred via pendingDictationStop');
-    pendingDictationStop = true;
-    return;
+    if (token !== dictationStartToken) return; // cancelled, or a newer press, while the focus query ran
+    // Still changing sessions: the press's own start picks this up. Otherwise carry on and stop it here.
+    if (sessionTransitionPromise !== null) {
+      traceMainVerbose('stopDictationFromHotkey deferred via pendingDictationStop');
+      pendingDictationStop = true;
+      return;
+    }
   }
   const currentFocus = pendingDictationPasteTarget ?? await getFrontmostFocusSnapshotWithRetry();
+  if (token !== dictationStartToken) return; // cancelled, or a newer press, while the focus query ran
   pendingDictationPasteTarget = currentFocus;
   await runSessionTransition(async () => {
     if (activeSessionMode !== 'dictation') {
       traceMainVerbose(`stopDictationFromHotkey skipped because activeMode=${activeSessionMode ?? 'none'}`);
       return;
     }
-    const shouldCancel = pendingDictationCancel
-      || (dictationStartedAtMs !== null && Date.now() - dictationStartedAtMs < 400);
-    if (shouldCancel) {
-      traceMainVerbose(`stopDictationFromHotkey abort short dictation session=${activeSessionId ?? 'none'}`);
-      pendingDictationPasteTarget = null;
-      await stopActiveSession();
-      clearActiveSession(activeSessionId ?? undefined);
-      setOverlayMode('hidden');
-      return;
+    const releasedAtMs = dictationPhysicalUpAtMs ?? Date.now();
+    dictationPhysicalDownAtMs = null;
+    dictationPhysicalUpAtMs = null;
+    // Keep recording a moment past the physical release so the end of the last word is not clipped.
+    const tailLeftMs = DICTATION_RELEASE_TAIL_MS - (Date.now() - releasedAtMs);
+    if (tailLeftMs > 0) {
+      await new Promise<void>(resolve => setTimeout(resolve, tailLeftMs));
     }
     emitLocalDictationProcessingState();
-    await stopActiveSession();
+    const sessionId = activeSessionId;
+    if (sessionId && !cancelledDictationSessions.has(sessionId)) stoppingDictationSessionId = sessionId;
+    try {
+      await stopActiveSession();
+    } finally {
+      if (stoppingDictationSessionId === sessionId) stoppingDictationSessionId = null;
+    }
   });
   dictationStartedAtMs = null;
   pendingDictationCancel = false;
@@ -1289,6 +1513,9 @@ function isModifierOnlyBindingActive() {
 
 function restartDictationHotkeyListener() {
   const settings = loadSettings();
+  bridge.setWarmMic(settings.dictationEnabled && settings.dictationWarmMicEnabled, settings.dictationDeviceId);
+  const isLocalModel = ['tea-asr', 'breeze-gguf', 'sensevoice'].includes(settings.dictationSttModel);
+  bridge.preloadModel(settings.dictationEnabled && isLocalModel ? settings.dictationSttModel : null);
   if (!settings.dictationEnabled) {
     hotkeyListenerMode = 'idle';
     nativeHotkeyBridge.stopListening();
@@ -1467,6 +1694,23 @@ async function toggleDictationEnabledFromTray() {
   rebuildTrayMenu();
 }
 
+function buildRecentDictationMenuItem(): MenuItemConstructorOptions {
+  const items = buildRecentDictationItems(listDictationLearningRecords(getDictationLearningHistoryPath()));
+  return {
+    label: '複製最近的語音輸入',
+    enabled: items.length > 0,
+    submenu: items.map(item => ({
+      label: item.label,
+      click: () => {
+        // Look the record up again by id: the text may have been corrected since the menu was built.
+        const latest = buildRecentDictationItems(listDictationLearningRecords(getDictationLearningHistoryPath()), 20)
+          .find(candidate => candidate.id === item.id);
+        clipboard.writeText((latest ?? item).text);
+      },
+    })),
+  };
+}
+
 function rebuildTrayMenu() {
   if (!tray) {
     return;
@@ -1496,6 +1740,8 @@ function rebuildTrayMenu() {
         void toggleDictationEnabledFromTray();
       },
     },
+    { type: 'separator' },
+    buildRecentDictationMenuItem(),
     { type: 'separator' },
     {
       label: updateMenuLabel,
@@ -1599,13 +1845,15 @@ function persistOverlayBounds() {
 function bindBridge() {
   traceMain('bindBridge called');
   bridge.on('partial_caption', (event: SidecarEvent) => {
-    if (event.type === 'partial_caption' && event.mode === 'subtitle') {
+    // A translation can arrive after its session has closed.
+    if (event.type === 'partial_caption' && event.mode === 'subtitle' && isCurrentCaptionSession('subtitle', event.sessionId)) {
       setOverlayVisible(true);
     }
     sendToWindows('sidecar:event', event);
   });
   bridge.on('final_caption', (event: SidecarEvent) => {
-    if (event.type === 'final_caption' && event.mode === 'subtitle') {
+    // A translation can arrive after its session has closed.
+    if (event.type === 'final_caption' && event.mode === 'subtitle' && isCurrentCaptionSession('subtitle', event.sessionId)) {
       setOverlayVisible(true);
     }
     appendCaption(event);
@@ -1616,18 +1864,18 @@ function bindBridge() {
     sendToWindows('sidecar:event', event);
   });
   bridge.on('meeting_speakers_relabeled', forwardEvent);
-  bridge.on('metrics', forwardEvent);
+  bridge.on('metrics', (event: SidecarEvent) => {
+    if (event.type === 'metrics' && stopOrphanedDictation(event.sessionId)) return;
+    forwardEvent(event);
+  });
   bridge.on('session_state', (event: SidecarEvent) => {
-    if (event.type === 'session_state' && event.mode === 'meeting') {
+    if (event.type === 'session_state' && event.mode === 'dictation' && event.state === 'streaming'
+      && stopOrphanedDictation(event.sessionId)) return;
+    if (event.type === 'session_state' && (event.mode === 'meeting' || event.mode === 'subtitle')) {
       // The overlay stays up while a meeting is paused so the transcript so far remains readable.
-      setOverlayVisible(event.state === 'streaming' || event.state === 'paused', 'meeting');
-    }
-    if (event.type === 'session_state' && event.mode === 'subtitle') {
-      if (event.state === 'streaming') {
-        setOverlayVisible(true);
-      } else {
-        setOverlayVisible(false);
-      }
+      const visible = event.state === 'streaming' || (event.mode === 'meeting' && event.state === 'paused');
+      const allowed = visible ? isCurrentCaptionSession(event.mode, event.sessionId) : mayHideCaptionWindow(event.mode, event.sessionId);
+      if (allowed) setOverlayVisible(visible, event.mode);
     }
     if (event.type === 'session_state' && event.state === 'error') {
       clearActiveSession(event.sessionId);
@@ -1645,6 +1893,7 @@ function bindBridge() {
       return;
     }
     if (event.type === 'dictation_state') {
+      if (event.state === 'recording' && stopOrphanedDictation(event.sessionId)) return;
       if (!dictationSnapshotPending) showDictationOverlay();
       if (event.state === 'stopped' || event.state === 'error') {
         dictationHotkeyPressed = false;
@@ -1653,20 +1902,59 @@ function bindBridge() {
     forwardEvent(event);
   });
   bridge.on('dictation_final', (event: SidecarEvent) => {
-    if (event.type === 'dictation_final' && cancelledDictationSessions.delete(event.sessionId)) {
+    if (event.type === 'dictation_final' && cancelledDictationSessions.has(event.sessionId)) {
       traceMain(`dictation final dropped because the user cancelled session=${event.sessionId}`);
       return;
     }
-    dictationFinalInProgress = true;
+    if (event.type !== 'dictation_final') return;
+    const { sessionId } = event;
+    if (stopOrphanedDictation(sessionId)) {
+      traceMain(`dictation final dropped because nothing shows this take session=${sessionId}`);
+      return;
+    }
+    finalizingDictationSessionId = sessionId;
     void handleDictationFinal(event).catch(() => {
       traceMain('dictation final output failed');
     }).finally(() => {
-      dictationFinalInProgress = false;
+      if (finalizingDictationSessionId === sessionId) finalizingDictationSessionId = null;
+      // The X already closed this take, and the overlay may belong to the next one by now.
+      if (cancelledDictationSessions.has(sessionId)) return;
       // A blocked paste or an empty result carries a message the user has to be able to read.
       // A newer session that is still active owns the overlay; only hide it when nothing else is running.
       if (!activeSessionId) hideDictationOverlaySoon(dictationResultNeedsReading ? DICTATION_WARNING_VISIBLE_MS : 1800);
       dictationResultNeedsReading = false;
     });
+  });
+  // The sidecar was replaced or died: whatever it was doing is gone, and nothing more will arrive for it.
+  bridge.on('lost', ({ reason }: { reason: string }) => {
+    const takeId = stoppingDictationSessionId ?? (activeSessionMode === 'dictation' ? activeSessionId : null);
+    // Only a take the user is still waiting for is worth a message: not one they dropped or already received.
+    const isUnreported = takeId !== null && !cancelledDictationSessions.has(takeId)
+      && !deliveredDictationFinalSessions.has(takeId) && activeDictationToken === dictationStartToken;
+    // With no engine to replace it, say so as long as a dictation overlay is up.
+    const isUnrecoverable = reason === 'spawn_failed' && (takeId !== null || overlayMode === 'dictation');
+    traceMain(`sidecar_lost reason=${reason} session=${takeId ?? 'none'}`);
+    stoppingDictationSessionId = null;
+    if (activeSessionId && (activeSessionMode === 'meeting' || activeSessionMode === 'subtitle')) {
+      // The settings window would otherwise keep showing a session that no longer exists.
+      sendToWindows('sidecar:event', { type: 'session_state', mode: activeSessionMode, sessionId: activeSessionId,
+        state: 'error', detail: '語音引擎沒有回應，已重新啟動' } satisfies SidecarEvent);
+      setOverlayVisible(false);
+    }
+    if (activeSessionMode) clearActiveSession();
+    if (!isUnreported && !isUnrecoverable) return;
+    if (takeId) cancelledDictationSessions.add(takeId);
+    dictationHotkeyPressed = false;
+    showDictationOverlay();
+    sendToWindows('sidecar:event', {
+      type: 'error',
+      mode: 'dictation',
+      sessionId: takeId ?? randomUUID(),
+      code: 'sidecar_lost',
+      message: reason === 'spawn_failed' ? '語音引擎無法啟動，請重開 App' : '沒有辨識到，請再說一次',
+      recoverable: true,
+    } satisfies SidecarEvent);
+    hideDictationOverlaySoon(DICTATION_WARNING_VISIBLE_MS);
   });
   bridge.on('session_stopped_ack', (event: SidecarEvent) => {
     if (event.type === 'session_stopped_ack') {
@@ -1677,23 +1965,24 @@ function bindBridge() {
     forwardEvent(event);
   });
   bridge.on('error', (event: SidecarEvent) => {
+    if (event.type === 'error' && event.sessionId && cancelledDictationSessions.has(event.sessionId)) return;
     let nextEvent = event;
     if (isRecoverableGroqWhisperQuotaError(event) && fallbackDictationSttToAppleStt('groq-whisper')) {
       nextEvent = {
         ...event,
-        message: 'Groq Whisper 額度已用完，已自動切換為 SFSpeechRecognizer。',
+        message: 'Groq Whisper 額度已用完，已自動切換為 Apple 原生語音。',
       };
     }
-    if (isRecoverableBreezeAsrError(event) && fallbackDictationSttToAppleStt('breeze-asr-25')) {
-      nextEvent = {
-        ...event,
-        message: 'Breeze ASR 無法完成本次辨識，已切回 SFSpeechRecognizer；請再說一次。',
-      };
-    }
-    if (event.type === 'error' && (event.mode === 'subtitle' || event.mode === 'meeting') && !event.recoverable) {
+    if (event.type === 'error' && (event.mode === 'subtitle' || event.mode === 'meeting') && !event.recoverable
+      && mayHideCaptionWindow(event.mode, event.sessionId)) {
       setOverlayVisible(false);
     }
     if (nextEvent.type === 'error' && !nextEvent.recoverable) {
+      // The engine is still capturing for this session until it is told to stop.
+      if (activeSessionMode && nextEvent.sessionId === activeSessionId) {
+        if (activeSessionMode === 'dictation') cancelledDictationSessions.add(activeSessionId);
+        void stopActiveSession();
+      }
       clearActiveSession(nextEvent.sessionId);
     }
     rebuildTrayMenu();
@@ -1826,7 +2115,7 @@ async function checkForAppUpdates(manual = false) {
         currentLeaf,
         assets: pickUpdateAssets(latest.assets, latest.version, latest.allowLoopbackAssets),
         installDirWritable: currentApp ? canWriteInstallDir(currentApp) : false,
-        sessionActive: Boolean(activeSessionMode) || dictationFinalInProgress,
+        sessionActive: Boolean(activeSessionMode || finalizingDictationSessionId),
       });
       const canInstall = decision.mode === 'auto' && currentApp !== null;
       const result = await showUpdateBox({
@@ -1889,16 +2178,18 @@ async function checkForAppUpdates(manual = false) {
 function forwardHotkeyEvent(event: DictationHotkeyEvent) {
   traceMainVerbose(`hotkey event=${event.type} keyCode=${String(event.keyCode)} pressed=${String(dictationHotkeyPressed)} mode=${hotkeyListenerMode}`);
   sendToWindows('dictation:hotkey-event', event);
-  if (dictationFinalInProgress) return;
   if (hotkeyListenerMode !== 'dictation') {
     return;
   }
   if (event.type === 'hotkey_down') {
-    if (dictationHotkeyPressed) {
+    // While the previous take is still being turned into text, a new press is ignored; the X frees the key.
+    if (dictationHotkeyPressed || finalizingDictationSessionId || stoppingDictationSessionId) {
       return;
     }
     dictationHotkeyPressed = true;
     dictationHotkeyDownAtMs = Date.now();
+    dictationPhysicalDownAtMs = dictationHotkeyDownAtMs;
+    dictationPhysicalUpAtMs = null;
     if (isModifierOnlyBindingActive()) {
       clearDictationModifierOnlyStartTimeout();
       dictationModifierOnlyStartTimeout = setTimeout(() => {
@@ -1912,12 +2203,26 @@ function forwardHotkeyEvent(event: DictationHotkeyEvent) {
     }
     void startDictationFromHotkey();
   } else if (event.type === 'hotkey_up') {
-    clearDictationModifierOnlyStartTimeout();
+    // Nothing to release after the X, ✓ or an ignored press.
+    if (!dictationHotkeyPressed) return;
+    // A modifier let go before recording was even started (Ctrl+C) has no take to end.
+    if (dictationModifierOnlyStartTimeout) {
+      clearDictationModifierOnlyStartTimeout();
+      dictationHotkeyPressed = false;
+      return;
+    }
+    if (event.recovered) traceMain('dictation hotkey_release_recovered');
     pendingDictationCancel = Boolean(event.cancelled);
+    dictationPhysicalUpAtMs = Date.now();
     dictationHotkeyPressed = false;
     void stopDictationFromHotkey();
   } else if (event.type === 'listener_stopped' || event.type === 'error') {
     clearDictationModifierOnlyStartTimeout();
+    // A helper that is gone can never report the release, so end the hold now.
+    if (event.type === 'listener_stopped' && dictationHotkeyPressed) {
+      dictationPhysicalUpAtMs = Date.now();
+      void stopDictationFromHotkey();
+    }
     dictationHotkeyPressed = false;
     dictationStartedAtMs = null;
     pendingDictationCancel = false;
@@ -2208,6 +2513,8 @@ app.whenReady().then(() => {
   traceMain('app.whenReady entered');
   traceMain('dictation focus_revision=4');
   logEnvironmentReport();
+  // Before any window reads the settings: a removed engine is replaced once, with a notice.
+  migratePrunedEngineSettings(modelDownloader.checkStatus().teaAsr);
 
   createSettingsWindow();
   createOverlayWindow();
@@ -2255,11 +2562,12 @@ app.whenReady().then(() => {
   ipcMain.handle('dictation-corrections:submit', (_event, recordId: string, correctedText: string): DictationCorrectionOutcome => {
     const historyPath = getDictationLearningHistoryPath();
     const settings = loadSettings();
-    const outcome: DictationCorrectionOutcome = { pairs: [], promoted: [], skipped: [], dictionaryEnabled: settings.dictationDictionaryEnabled };
+    const outcome: DictationCorrectionOutcome = { pairs: [], ready: [], skipped: [], dictionaryEnabled: settings.dictationDictionaryEnabled };
     const record = listDictationLearningRecords(historyPath).find((item) => item.id === recordId);
     const corrected = typeof correctedText === 'string' ? correctedText.trim() : '';
     if (!record || !corrected) return outcome;
     setDictationLearningCorrectedText(historyPath, recordId, corrected);
+    rebuildTrayMenu();
     const submission = submitCorrection({
       correctionsPath: getDictationCorrectionsPath(),
       finalText: record.finalText,
@@ -2269,12 +2577,16 @@ app.whenReady().then(() => {
       nowMs: Date.now(),
     });
     outcome.pairs = submission.pairs;
-    outcome.promoted = submission.promoted;
+    outcome.ready = submission.ready;
     outcome.skipped = submission.skipped;
-    if (submission.promoted.length) {
-      sendToWindows('settings:changed', saveSettings({ dictationDictionaryText: submission.dictionaryText }));
-    }
     return outcome;
+  });
+  ipcMain.handle('dictation-corrections:confirm', (_event, pair: DictationCorrectionPair) => {
+    const settings = loadSettings();
+    const rule = confirmCorrection({ correctionsPath: getDictationCorrectionsPath(), pair, dictionaryText: settings.dictationDictionaryText ?? '' });
+    const nextSettings = rule.added ? saveSettings({ dictationDictionaryText: rule.text }) : settings;
+    if (rule.added) sendToWindows('settings:changed', nextSettings);
+    return { added: rule.added, reason: rule.added ? undefined : rule.reason, corrections: listCorrections(getDictationCorrectionsPath()), settings: nextSettings };
   });
   ipcMain.handle('dictation-corrections:list', () => listCorrections(getDictationCorrectionsPath()));
   ipcMain.handle('dictation-corrections:remove', (_event, pair: DictationCorrectionPair) => {
@@ -2341,23 +2653,14 @@ app.whenReady().then(() => {
     await stopDictationFromHotkey();
     return { ok: true };
   });
-  ipcMain.handle('dictation:cancel', async () => {
-    if (activeSessionMode !== 'dictation' && !sessionTransitionPromise) return { ok: false };
-    dictationHotkeyPressed = false;
-    dictationOverlaySuppressed = true;
-    dictationStartToken += 1;
-    dictationSnapshotPending = false;
-    pendingDictationPasteTarget = null;
-    if (activeSessionId) cancelledDictationSessions.add(activeSessionId);
+  // A finished warning or error can be closed by hand instead of waiting for its timeout.
+  ipcMain.handle('dictation:dismiss', () => {
     hideDictationOverlayNow();
-    // A session that is still starting cannot be stopped yet; wait for it, then discard it.
-    if (sessionTransitionPromise) await sessionTransitionPromise.catch(() => {});
-    if (activeSessionMode === 'dictation') {
-      if (activeSessionId) cancelledDictationSessions.add(activeSessionId);
-      pendingDictationCancel = true;
-      await stopDictationFromHotkey();
-      hideDictationOverlayNow();
-    }
+    return { ok: true };
+  });
+  // The X always closes, whatever stage the take is in and even if no session is behind the overlay any more.
+  ipcMain.handle('dictation:cancel', async () => {
+    await abandonDictationTake();
     return { ok: true };
   });
   ipcMain.handle('dictation:stop-hotkey-test', () => {
@@ -2366,6 +2669,7 @@ app.whenReady().then(() => {
     return { ok: true };
   });
   ipcMain.handle('session:start', async (_event, config: CaptionConfig) => {
+    if (isRetranscribing()) throw new Error('重轉錄音進行中，等它完成（或先取消）再開始，兩者共用運算資源。');
     await runSessionTransition(async () => {
       if (activeSessionMode) {
         await stopActiveSession();
@@ -2514,6 +2818,12 @@ app.whenReady().then(() => {
   ipcMain.handle('meeting:generate-copilot-insights', (_event, request: MeetingCopilotInsightsRequest) => {
     return runMeetingCopilotInsights(request);
   });
+  ipcMain.handle('meeting:retranscribe', (_event, transcriptPath?: string) => runMeetingRetranscribe(transcriptPath));
+  ipcMain.handle('meeting:retranscribe-cancel', () => { cancelRetranscribe(); });
+  ipcMain.handle('meeting:warm-notes', (_event, request: MeetingFullNotesRequest) => warmMeetingNotes(request));
+  ipcMain.handle('meeting:generate-full-notes', (_event, request: MeetingFullNotesRequest) => {
+    return runMeetingFullNotes(request);
+  });
   ipcMain.handle('meeting:generate-notes', (_event, request: MeetingNotesRequest) => {
     return runMeetingNotesGeneration(request);
   });
@@ -2544,6 +2854,10 @@ app.whenReady().then(() => {
     return { ok: true };
   });
 
+  ipcMain.handle('models:delete-retired', () => {
+    modelDownloader.deleteRetiredModels();
+    return modelDownloader.checkStatus();
+  });
   ipcMain.handle('models:delete', (_event, modelKey: string) => {
     modelDownloader.deleteModel(modelKey);
     return modelDownloader.checkStatus();
@@ -2572,6 +2886,12 @@ app.whenReady().then(() => {
     return { ok: true };
   });
   ipcMain.handle('overlay:hide', () => {
+    // The animated icon calls this before opening settings. While a dictation is being recorded or transcribed its
+    // overlay stays: it is the only sign the microphone is on, and hiding it would discard the take.
+    if (overlayMode === 'dictation'
+      && (activeSessionMode === 'dictation' || stoppingDictationSessionId || finalizingDictationSessionId)) {
+      return { ok: true };
+    }
     return hideSubtitleOverlayAndStopSessionIfNeeded().then(() => ({ ok: true }));
   });
 
@@ -2599,6 +2919,7 @@ app.on('activate', () => {
 
 app.on('before-quit', () => {
   isQuitting = true;
+  cancelRetranscribe();
   nativeHotkeyBridge.stopListening();
   bridge.dispose();
 });

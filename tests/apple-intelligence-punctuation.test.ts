@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { polishDictationText } from '../electron/apple-intelligence.js';
+import { polishDictationText, removeStutters } from '../electron/apple-intelligence.js';
 import { applyQuestionMarks, finishPunctuation, stripFullWidthMarks, transplantPunctuation } from '../electron/dictation-punctuation.js';
 
 const options = {enabled: true, language: 'zh-TW', style: 'literal', glossary: '', maxExpansionRatio: 1.3};
@@ -187,4 +187,21 @@ test('潤飾整理 may delete fillers, immediate repeats and the retracted half 
     const result = await polishDictationText(input, polishedOptions, async () => ({status: 'ok', text: tidy}));
     assert.equal(result.text, expected, input);
   }
+});
+
+test('潤飾整理 keeps the usable deletions when the model also cut something it may not', async () => {
+  const result = await polishDictationText('就是我覺得這個功能應該可以先上線啦然後那個我們再看回饋', polishedOptions,
+    async () => ({status: 'ok', text: '我覺得這個功能應該可以先上線，然後我們再看回饋。'}));
+  assert.equal(result.text, '我覺得這個功能應該可以先上線啦，然後我們再看回饋');
+});
+
+test('stutters are removed by rule only for 潤飾整理, even when the model is unavailable', async () => {
+  const input = '呃我覺得這個這個功能然後我們然後我們再再看看';
+  const unavailable = async () => ({status: 'unavailable' as const, reason: 'timeout'});
+  assert.equal((await polishDictationText(input, polishedOptions, unavailable)).text, '我覺得這個功能然後我們再看看');
+  assert.equal((await polishDictationText(input, options, unavailable)).text, input);
+});
+
+test('ordinary doubled words are not treated as stutters', () => {
+  for (const text of ['謝謝你一個一個看看', '我們研究研究很多很多方案', '媽媽常常考慮考慮']) assert.equal(removeStutters(text), text);
 });

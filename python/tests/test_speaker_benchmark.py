@@ -135,8 +135,10 @@ class SpeakerBenchmarkTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             t = np.arange(16000 * 2, dtype=np.float32) / 16000.0
-            reference = 0.12 * np.sin(2 * math.pi * 220 * t)
-            non_match = 0.12 * np.sin(2 * math.pi * 440 * t)
+            # Speech comes in bursts. A tone that never pauses is what the quality gate rejects as non-speech.
+            bursts = (t % 0.4) < 0.25
+            reference = 0.12 * np.sin(2 * math.pi * 220 * t) * bursts
+            non_match = 0.12 * np.sin(2 * math.pi * 440 * t) * bursts
             write_wav(root / "reference.wav", reference)
             write_wav(root / "match.wav", reference)
             write_wav(root / "non-match.wav", non_match)
@@ -156,6 +158,12 @@ class SpeakerBenchmarkTest(unittest.TestCase):
             payload = json.loads(Path(output["jsonPath"]).read_text(encoding="utf-8"))
             self.assertEqual(payload["summary"]["totalCases"], 2)
             self.assertEqual(len(payload["results"]), 2)
+            self.assertEqual(payload["results"][0]["outcome"], "true_positive")
+            self.assertTrue(all(result["quality_valid"] for result in payload["results"]))
+
+            write_wav(root / "reference.wav", 0.12 * np.sin(2 * math.pi * 220 * t))
+            with self.assertRaisesRegex(RuntimeError, "Reference audio is not usable"):
+                run_benchmark(manifest_path, root / "out")
 
 
 if __name__ == "__main__":

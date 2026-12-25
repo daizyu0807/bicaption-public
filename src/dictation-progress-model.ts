@@ -2,7 +2,7 @@
  * Maps the stage the dictation is really in, and how long it has been there, to a bar position. The stage boundaries
  * come from real events (recognition done, polish done, paste done); inside a stage the bar advances against how long
  * that stage has actually taken on this machine for this engine. Recognition scales with how long the user spoke, so a
- * batch engine (Breeze, Groq) is not judged by a streaming engine's 0.2 s. The bar never claims completion early and
+ * batch engine (Groq) is not judged by a streaming engine's 0.2 s. The bar never claims completion early and
  * jumps ahead when a stage finishes sooner than expected.
  */
 export type TimedStage = 'transcribing' | 'polishing' | 'outputting';
@@ -19,7 +19,6 @@ export interface StageDurations {
 /** Starting guesses per engine, from measured sessions; they are replaced by what this machine actually does. */
 export function defaultDurationsForEngine(engine: string): StageDurations {
   const base = { polishing: 900, outputting: 800 };
-  if (engine === 'breeze-asr-25') return { ...base, transcribing: 800, transcribingPerSecond: 250 };
   if (engine === 'groq-whisper') return { ...base, transcribing: 700, transcribingPerSecond: 80 };
   return { ...base, transcribing: 120, transcribingPerSecond: 15 };
 }

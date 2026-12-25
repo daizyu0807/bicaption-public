@@ -1,21 +1,15 @@
 import type { AppSettings } from '../electron/types.js';
 import { migrateRetiredSttModel } from '../electron/stt-model-migration.js';
 
-// Apple SFSpeechRecognizer needs a fixed locale; the sidecar silently
-// falls back to en-US when it receives "auto", so the UI must not allow
-// that combination.
-export function sttModelSupportsAutoDetect(model: string): boolean {
-  return model !== 'apple-stt';
+// Every engine can be chosen with an automatic source language. Apple speech has no language detection, so for it "auto"
+// means Traditional Chinese (which also reads the English mixed into it); the sidecar does that mapping.
+export function sttModelSupportsAutoDetect(_model: string): boolean {
+  return true;
 }
 
-// Only correct combinations that would silently misbehave; never override
-// an engine the user picked on purpose.
+// Only retired engines are replaced; never override an engine the user picked on purpose.
 export function resolveSttModelForSourceLang(sourceLang: string, currentModel: string): string {
-  currentModel = migrateRetiredSttModel(currentModel, sourceLang);
-  if (sourceLang === 'auto' && !sttModelSupportsAutoDetect(currentModel)) {
-    return 'sensevoice';
-  }
-  return currentModel;
+  return migrateRetiredSttModel(currentModel, sourceLang);
 }
 
 export function getDefaultSubtitleTargetLang(sourceLang: string): string {

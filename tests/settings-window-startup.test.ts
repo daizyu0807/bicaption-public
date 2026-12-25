@@ -27,7 +27,7 @@ function createHost() {
     isMinimized() { return this.minimized; }
     restore() { this.minimized = false; }
   }
-  const context = vm.createContext({ BrowserWindow, preloadPath: '', rendererEntry: '', isDev: false,
+  const context = vm.createContext({ migratePrunedEngineSettings: () => {}, modelDownloader: { checkStatus: () => ({ teaAsr: false }) }, BrowserWindow, preloadPath: '', rendererEntry: '', isDev: false,
     isPackaged: true, isQuitting: false, trayAvailable: true, settingsWindow: null,
     app: { dock: { show() { dockVisible = true; }, hide() { dockVisible = false; } } },
     process: { platform: 'darwin', env: {} }, traceMain() {}, logEnvironmentReport() {},

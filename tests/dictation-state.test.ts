@@ -259,3 +259,32 @@ test('a repeated "connecting" while the recogniser loads does not undo "recordin
   assert.equal(next.dictationState, 'idle');
   assert.equal(next.activeSessionId, 'dictation-2');
 });
+
+test('a finished warning or error can be dismissed by hand, a running or successful overlay cannot', () => {
+  const empty = getDictationProgress(stateWith({ dictationState: 'done', finalText: '' }), { polishEnabled: true })!;
+  assert.equal(empty.dismissible, true);
+  const failed = getDictationProgress(stateWith({ dictationState: 'error', lastError: 'mic lost' }), { polishEnabled: true })!;
+  assert.equal(failed.dismissible, true);
+  const fallback = getDictationProgress(stateWith({
+    dictationState: 'done', finalText: '你好', outputAction: 'copy-and-paste', outputStatus: 'fallback',
+    outputDetail: 'Paste unavailable, kept clipboard copy.',
+  }), { polishEnabled: true })!;
+  assert.equal(fallback.dismissible, true);
+  const pasted = getDictationProgress(stateWith({
+    dictationState: 'done', finalText: '你好', outputAction: 'copy-and-paste', outputStatus: 'pasted',
+  }), { polishEnabled: true })!;
+  assert.notEqual(pasted.dismissible, true);
+});
+
+test('while the model loads the user is told the microphone is already listening, and only once it really is', () => {
+  const event = (state: any, extra: Record<string, unknown>) => reduceDictationEvent(state, { mode: 'dictation', sessionId: 'dictation-1', ...extra } as any);
+  const options = { polishEnabled: false, nowMs: 20_000 };
+  let state = event({ ...reduceDictationStarting(), startedAtMs: 10_000 }, { type: 'session_state', state: 'connecting' });
+  assert.doesNotMatch(getDictationProgress(state, options)!.detail ?? '', /已在收音/, 'the microphone is not open yet');
+  state = event(state, { type: 'dictation_state', state: 'recording', detail: 'model_loading' });
+  state = event(state, { type: 'session_state', state: 'connecting', detail: 'Loading TEA-ASR model...' });
+  assert.equal(getDictationProgress(state, options)!.detail, '已在收音，可以先說');
+  assert.equal(getDictationProgress(event(state, { type: 'dictation_state', state: 'processing' }), options)!.title, '辨識中');
+  state = event(state, { type: 'session_state', state: 'streaming' });
+  assert.equal(getDictationProgress(state, options)!.detail, '放開快捷鍵後開始辨識');
+});

@@ -51,7 +51,6 @@ LOCAL_LLM_EXCLUDES=()
 LOCAL_LLM_REWRITE_FLAG=""
 MLX_FLAGS=()
 MLX_LM_FLAGS=()
-BREEZE_ASR_FLAGS=()
 TRANSCRIBE_CPP_FLAGS=()
 
 if bicaption_include_local_llm; then
@@ -82,19 +81,15 @@ else
     --exclude-module transformers
     --exclude-module mlx_lm
   )
-  # mlx-whisper imports timing helpers at module load.  Breeze packages need
-  # scipy, numba, and llvmlite even when word timestamps are disabled.
-  if ! bicaption_include_breeze_asr; then
-    LOCAL_LLM_EXCLUDES+=(
-      --exclude-module scipy
-      --exclude-module numba
-      --exclude-module llvmlite
-    )
-  fi
+  LOCAL_LLM_EXCLUDES+=(
+    --exclude-module scipy
+    --exclude-module numba
+    --exclude-module llvmlite
+  )
   echo "[build-sidecar] Optional local LLM runtime is not bundled. Set BICAPTION_INCLUDE_LOCAL_LLM=1 to include it."
 fi
 
-if bicaption_include_local_llm || bicaption_include_breeze_asr; then
+if bicaption_include_local_llm; then
   # Avoid `--collect-all mlx`: PyInstaller's isolated import path can trigger
   # Metal device initialization and crash on some macOS setups during build.
   # Package the required MLX runtime files explicitly instead.
@@ -126,17 +121,7 @@ PY
     echo "[build-sidecar] WARNING: mlx package directory not found, MLX runtime won't work in packaged build"
   fi
 else
-  LOCAL_LLM_EXCLUDES+=(--exclude-module mlx --exclude-module mlx_whisper)
-fi
-
-if bicaption_include_breeze_asr; then
-  BREEZE_ASR_FLAGS=(
-    --hidden-import mlx_whisper
-    --collect-all mlx_whisper
-  )
-  echo "[build-sidecar] Including opt-in Breeze ASR 25 runtime"
-else
-  BREEZE_ASR_FLAGS=(--exclude-module mlx_whisper)
+  LOCAL_LLM_EXCLUDES+=(--exclude-module mlx)
 fi
 
 # transcribe.cpp finds its native library through the "transcribe_cpp.native" entry point of the
@@ -151,9 +136,9 @@ if bicaption_include_transcribe_cpp; then
       --copy-metadata transcribe-cpp
       --copy-metadata transcribe-cpp-native
     )
-    echo "[build-sidecar] Including transcribe.cpp runtime (Breeze ASR GGUF, Qwen3-ASR)"
+    echo "[build-sidecar] Including transcribe.cpp runtime (Breeze, TEA-ASR)"
   else
-    echo "[build-sidecar] WARNING: transcribe-cpp is not installed in the build venv; Breeze GGUF and Qwen3 will be unavailable in the packaged build"
+    echo "[build-sidecar] WARNING: transcribe-cpp is not installed in the build venv; Breeze and TEA-ASR will be unavailable in the packaged build"
   fi
 else
   TRANSCRIBE_CPP_FLAGS=(--exclude-module transcribe_cpp --exclude-module transcribe_cpp_native)
@@ -210,7 +195,6 @@ set +u
   "${LOCAL_LLM_EXCLUDES[@]}" \
   "${MLX_FLAGS[@]}" \
   "${MLX_LM_FLAGS[@]}" \
-  "${BREEZE_ASR_FLAGS[@]}" \
   "${TRANSCRIBE_CPP_FLAGS[@]}" \
   $SHERPA_COLLECT \
   $SHERPA_NATIVE \
@@ -238,11 +222,6 @@ for cache_dir in sorted(root.rglob("__pycache__"), reverse=True):
 PY
   fi
 
-  if bicaption_include_breeze_asr; then
-    touch "$PYTHON_DIR/dist/bicaption-sidecar/breeze-asr-runtime.enabled"
-  else
-    rm -f "$PYTHON_DIR/dist/bicaption-sidecar/breeze-asr-runtime.enabled"
-  fi
   if [ ${#TRANSCRIBE_CPP_FLAGS[@]} -gt 0 ] && [[ "${TRANSCRIBE_CPP_FLAGS[0]}" == "--hidden-import" ]]; then
     touch "$PYTHON_DIR/dist/bicaption-sidecar/transcribe-runtime.enabled"
   else

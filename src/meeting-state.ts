@@ -21,6 +21,8 @@ export interface MeetingCaptionRecord {
 export interface MeetingViewState {
   entries: MeetingCaptionRecord[];
   partial: MeetingCaptionRecord | null;
+  /** Live words per source (a meeting with two sources has two recognizers talking at once). */
+  partials: Partial<Record<'microphone' | 'system', MeetingCaptionRecord>>;
   sessionState: string;
   activeSessionId: string | null;
   lastError: string | null;
@@ -30,11 +32,24 @@ export interface MeetingViewState {
 export const initialMeetingViewState: MeetingViewState = {
   entries: [],
   partial: null,
+  partials: {},
   sessionState: 'idle',
   activeSessionId: null,
   lastError: null,
   lastErrorCode: null,
 };
+
+/** Every live partial (whichever source) as the list the views show, in a fixed order (system, microphone) so rows do not swap places. */
+export function currentPartials(state: Pick<MeetingViewState, 'partial' | 'partials'>): MeetingCaptionRecord[] {
+  const list = (['system', 'microphone'] as const).map(source => state.partials[source]).filter((item): item is MeetingCaptionRecord => !!item && !!item.sourceText.trim());
+  if (state.partial && state.partial.sourceText.trim()) list.push(state.partial);
+  return list;
+}
+
+/** When a session ends, words that never became a saved line are kept rather than lost. */
+function withPartialsKept(state: MeetingViewState): MeetingCaptionRecord[] {
+  return currentPartials(state).reduce((entries, partial) => upsertMeetingEntry(entries, partial), state.entries);
+}
 
 function upsertMeetingEntry(entries: MeetingCaptionRecord[], nextEntry: MeetingCaptionRecord) {
   return [
@@ -52,6 +67,16 @@ export function reduceMeetingEvent(state: MeetingViewState, event: SidecarEvent)
     case 'partial_caption':
       if (!state.activeSessionId || event.sessionId !== state.activeSessionId) {
         return state;
+      }
+      if (event.source === 'microphone' || event.source === 'system') {
+        // One source's live words must not replace the other's: each is cleared only by a saved line of its own source.
+        return {
+          ...state,
+          partials: {
+            ...state.partials,
+            [event.source]: { id: event.segmentId, source: event.source, sourceText: event.sourceText, startedAtMs: event.startedAtMs, endedAtMs: event.updatedAtMs, isFinal: false },
+          },
+        };
       }
       return {
         ...state,
@@ -91,9 +116,12 @@ export function reduceMeetingEvent(state: MeetingViewState, event: SidecarEvent)
         return state;
       }
       const existing = state.entries.find((entry) => entry.id === event.segmentId);
+      const partials = { ...state.partials };
+      if (event.source) delete partials[event.source];
       return {
         ...state,
         partial: null,
+        partials,
         lastError: event.translatedText && state.lastErrorCode === 'translation_failed' ? null : state.lastError,
         lastErrorCode: event.translatedText && state.lastErrorCode === 'translation_failed' ? null : state.lastErrorCode,
         entries: upsertMeetingEntry(state.entries, {
@@ -136,6 +164,7 @@ export function reduceMeetingEvent(state: MeetingViewState, event: SidecarEvent)
           ...state,
           entries: [],
           partial: null,
+          partials: {},
           activeSessionId: event.sessionId,
           sessionState: event.state,
           lastError: null,
@@ -149,9 +178,10 @@ export function reduceMeetingEvent(state: MeetingViewState, event: SidecarEvent)
         ...state,
         sessionState: event.state,
         activeSessionId: event.state === 'stopped' || event.state === 'error' ? null : state.activeSessionId,
-        entries: (event.state === 'stopped' || event.state === 'error') && state.partial
-          ? upsertMeetingEntry(state.entries, state.partial) : state.entries,
+        entries: (event.state === 'stopped' || event.state === 'error')
+          ? withPartialsKept(state) : state.entries,
         partial: event.state === 'stopped' || event.state === 'error' ? null : state.partial,
+        partials: event.state === 'stopped' || event.state === 'error' ? {} : state.partials,
         lastError: event.state === 'error' ? event.detail ?? 'Unknown error' : state.lastError,
       };
     case 'session_stopped_ack':
@@ -161,9 +191,10 @@ export function reduceMeetingEvent(state: MeetingViewState, event: SidecarEvent)
       return {
         ...state,
         sessionState: 'stopped',
-        entries: state.partial ? upsertMeetingEntry(state.entries, state.partial) : state.entries,
+        entries: withPartialsKept(state),
         activeSessionId: null,
         partial: null,
+        partials: {},
       };
     case 'error':
       if (state.activeSessionId && event.sessionId !== state.activeSessionId) {

@@ -37,12 +37,15 @@ for module_name, attrs in stubbed_modules.items():
 
 import numpy as np
 import sidecar as sidecar_module
+if not hasattr(sys.modules["opencc"], "__file__"):
+    # The stubbed OpenCC has no dictionaries: these suites pin conversion with the converter they inject.
+    # test_zh_convert.py runs the real conversion.
+    sidecar_module.convert_recognized = lambda text, *, simplified_source, legacy: legacy.convert(text)
+    sidecar_module.variant_partners = dict
 HAS_REAL_NUMPY = hasattr(np, "array")
 
 from sidecar import (
     AppleSttTranscriber,
-    BreezeAsrBatchTranscriber,
-    BreezeAsrMeetingTranscriber,
     SidecarApp,
     StreamingLinearResampler,
     assess_speaker_audio,
@@ -67,7 +70,6 @@ from sidecar import (
     looks_like_garbage_text,
     make_segment_id,
     make_meeting_segment_id,
-    normalize_mlx_whisper_lang,
     normalize_groq_transcription_lang,
     is_groq_transcription_quota_error,
     normalize_text,
@@ -96,7 +98,7 @@ class TranslationProviderTest(unittest.TestCase):
         app = object.__new__(SidecarApp)
         app.translator = unittest.mock.Mock()
         app.translator.translate_many.return_value = ["Hello", "Hello"]
-        config = types.SimpleNamespace(source_lang="auto", target_lang="en", stt_model="breeze-asr-25", mode="meeting", session_id="mixed")
+        config = types.SimpleNamespace(source_lang="auto", target_lang="en", stt_model="tea-asr", mode="meeting", session_id="mixed")
         chunks = [sidecar_module.MeetingChunk(source="microphone", speaker_id="mic", speaker_label="我方", turn_id="turn", chunk=TranscriptChunk(
             mode="meeting", session_id="mixed", segment_id=str(i), source_text=text,
             started_at_ms=i*100, ended_at_ms=i*100+50, confidence=1, detected_lang=lang))
@@ -498,74 +500,6 @@ class TranslationProviderTest(unittest.TestCase):
 
     def test_allows_normal_sentence(self) -> None:
         self.assertFalse(looks_like_garbage_text("People dream high in the quiet of the night"))
-
-    def test_normalize_mlx_whisper_lang_maps_traditional_chinese_and_auto(self) -> None:
-        self.assertEqual(normalize_mlx_whisper_lang("zh-TW"), "zh")
-        self.assertEqual(normalize_mlx_whisper_lang("en"), "en")
-        self.assertIsNone(normalize_mlx_whisper_lang("auto"))
-
-    @unittest.skipUnless(HAS_REAL_NUMPY, "requires real numpy")
-    def test_breeze_asr_unavailable_emits_recoverable_error_without_output(self) -> None:
-        with patch.object(
-            sidecar_module,
-            "warm_breeze_asr_model",
-            side_effect=RuntimeError("missing runtime"),
-        ), patch.object(sidecar_module, "emit") as emit:
-            with self.assertRaisesRegex(RuntimeError, "Breeze ASR runtime unavailable"):
-                BreezeAsrBatchTranscriber(source_lang="zh-TW")
-        emitted = [call.args[0] for call in emit.call_args_list]
-        self.assertIn({"type": "error", "code": "breeze_asr_unavailable", "message": "Breeze ASR runtime 或固定版本模型尚未就緒。", "recoverable": True}, emitted)
-
-    def test_breeze_asr_meeting_uses_vad_segmented_transcriber(self) -> None:
-        config = types.SimpleNamespace(
-            stt_model="breeze-asr-25",
-            mode="meeting",
-            source_lang="auto",
-            partial_stable_ms=300,
-        )
-        with patch.object(sidecar_module, "BreezeAsrMeetingTranscriber") as transcriber_class:
-            instance = transcriber_class.return_value
-            self.assertIs(get_streaming_transcriber(config, announce=False), instance)
-        transcriber_class.assert_called_once_with(source_lang="auto", min_silence_duration=0.3)
-
-    @unittest.skipUnless(HAS_REAL_NUMPY, "requires real numpy")
-    def test_breeze_meeting_transcription_reuses_in_process_model_without_subprocess(self) -> None:
-        transcriber = object.__new__(BreezeAsrMeetingTranscriber)
-        transcriber._source_lang = "zh"
-        transcriber._segment_counter = 0
-        transcriber._failure_reported = False
-        audio = np.zeros(8_000, dtype=np.float32)
-
-        with patch.object(
-            sidecar_module,
-            "transcribe_breeze_asr_in_process",
-            return_value={"text": "會議字幕測試", "language": "zh"},
-        ) as transcribe, patch.object(sidecar_module.subprocess, "run") as subprocess_run:
-            chunks = transcriber.transcribe_buffer(audio, 2_000)
-
-        transcribe.assert_called_once()
-        subprocess_run.assert_not_called()
-        self.assertEqual(chunks[0].source_text, "會議字幕測試")
-
-    @unittest.skipUnless(HAS_REAL_NUMPY, "requires real numpy")
-    def test_breeze_dictation_reuses_in_process_model_without_subprocess(self) -> None:
-        transcriber = object.__new__(BreezeAsrBatchTranscriber)
-        transcriber._source_lang = "zh"
-        transcriber._initial_prompt = "BiCaption"
-        transcriber._segment_counter = 0
-        transcriber._failure_reported = False
-        audio = np.zeros(8_000, dtype=np.float32)
-
-        with patch.object(
-            sidecar_module,
-            "transcribe_breeze_asr_in_process",
-            return_value={"text": "語音輸入測試", "language": "zh"},
-        ) as transcribe, patch.object(sidecar_module.subprocess, "run") as subprocess_run:
-            chunks = transcriber.transcribe_buffer(audio, 2_000)
-
-        transcribe.assert_called_once_with(audio, "zh", "BiCaption")
-        subprocess_run.assert_not_called()
-        self.assertEqual(chunks[0].source_text, "語音輸入測試")
 
     def test_normalize_groq_transcription_lang_maps_traditional_chinese_and_auto(self) -> None:
         self.assertEqual(normalize_groq_transcription_lang("zh-TW"), "zh")
@@ -1287,7 +1221,7 @@ class TranslationProviderTest(unittest.TestCase):
         self.assertLess(order.index("capture started"), order.index("event recording"),
                         "the UI must not say recording before the microphone is open")
 
-    # ---- experimental Qwen3-ASR backend (BICAPTION_SENSEVOICE_BACKEND=qwen3) ----
+    # ---- recognition vocabulary ----
 
     def test_qwen3_vocabulary_merges_prompt_terms_and_dictionary_targets_without_junk(self) -> None:
         dictionary = "\n".join([
@@ -1303,8 +1237,8 @@ class TranslationProviderTest(unittest.TestCase):
         self.assertEqual(sidecar_module.build_qwen3_vocabulary("a, b, c, d", "", limit=2), ["a", "b"])
         # the dedicated hot-word list has priority (Qwen3 weighs earlier terms more), then the prompt terms, then the dictionary
         self.assertEqual(
-            sidecar_module.build_qwen3_vocabulary("Claude, Codex", "TypeScript <= type script", hotwords="NBA, PRD, claude"),
-            ["NBA", "PRD", "claude", "Codex", "TypeScript"],
+            sidecar_module.build_qwen3_vocabulary("Claude, Codex", "TypeScript <= type script", hotwords="API, SDK, claude"),
+            ["API", "SDK", "claude", "Codex", "TypeScript"],
         )
         self.assertEqual(sidecar_module.build_qwen3_vocabulary("", ""), [])
 
@@ -1328,62 +1262,19 @@ class TranslationProviderTest(unittest.TestCase):
             def close(self):
                 pass
 
+        class FakeWhisperRunOptions:
+            def __init__(self, initial_prompt=None):
+                self.initial_prompt = initial_prompt
+
         class FakeModule:
             Model = FakeModel
+            WhisperRunOptions = FakeWhisperRunOptions
 
             @staticmethod
             def set_log_callback(handler):
                 pass
 
         return FakeModule
-
-    def test_qwen3_backend_feeds_the_fixed_traditional_prompt_and_the_vocabulary(self) -> None:
-        import tempfile
-        import numpy as np
-
-        created: list = []
-        runs: list = []
-        with tempfile.NamedTemporaryFile(suffix=".gguf") as handle:
-            self._with_backend_env(BICAPTION_SENSEVOICE_BACKEND="qwen3", BICAPTION_QWEN3_GGUF=handle.name)
-            with patch.dict(sys.modules, {"transcribe_cpp": self._qwen3_fake(created, runs)}):
-                backend = sidecar_module.get_sensevoice_recognizer()
-                with_terms = sidecar_module.acquire_sensevoice_session(["Claude", "GitHub"])
-                without_terms = sidecar_module.acquire_sensevoice_session(None)
-                text, lang = with_terms.recognize(np.zeros(1600, dtype=np.float32))
-                without_terms.recognize(np.zeros(1600, dtype=np.float32))
-        self.assertIsInstance(backend, sidecar_module.Qwen3AsrModel)
-        self.assertEqual(created, [handle.name])
-        self.assertEqual((text, lang), ("你好 world", "zh"))
-        self.assertEqual(runs[0], {"prompt": sidecar_module.QWEN3_CONTEXT_PROMPT, "vocabulary": ["Claude", "GitHub"]})
-        self.assertEqual(runs[1], {"prompt": sidecar_module.QWEN3_CONTEXT_PROMPT})
-        self.assertIn("繁體中文", sidecar_module.QWEN3_CONTEXT_PROMPT)
-
-    def test_qwen3_backend_falls_back_to_sherpa_when_the_model_file_is_missing(self) -> None:
-        built: list = []
-        traced: list = []
-        self._with_backend_env(BICAPTION_SENSEVOICE_BACKEND="qwen3", BICAPTION_QWEN3_GGUF="/nonexistent/qwen3.gguf")
-        with patch.object(sidecar_module, "sherpa_onnx", self._fake_sherpa(built)), \
-                patch.object(sidecar_module, "trace_debug", side_effect=traced.append):
-            backend = sidecar_module.get_sensevoice_recognizer()
-        self.assertNotIsInstance(backend, sidecar_module.Qwen3AsrModel)
-        self.assertEqual(built, ["sherpa"])
-        self.assertTrue(any("falling back to sherpa-onnx" in line for line in traced))
-
-    def test_qwen3_model_is_released_after_three_idle_minutes_while_sensevoice_keeps_ten(self) -> None:
-        import tempfile
-
-        created: list = []
-        with tempfile.NamedTemporaryFile(suffix=".gguf") as handle:
-            self._with_backend_env(BICAPTION_SENSEVOICE_BACKEND="qwen3", BICAPTION_QWEN3_GGUF=handle.name)
-            with patch.dict(sys.modules, {"transcribe_cpp": self._qwen3_fake(created, [])}), \
-                    patch.object(sidecar_module.time, "monotonic", return_value=1000.0):
-                sidecar_module.get_sensevoice_recognizer()
-            self.assertEqual(sidecar_module.QWEN3_IDLE_TTL_SECONDS, 180.0)
-            with patch.object(sidecar_module.time, "monotonic", return_value=1000.0 + 179):
-                self.assertFalse(sidecar_module.release_idle_sensevoice_recognizer())
-            with patch.object(sidecar_module.time, "monotonic", return_value=1000.0 + 181):
-                self.assertTrue(sidecar_module.release_idle_sensevoice_recognizer())
-        self.assertEqual(sidecar_module.SENSEVOICE_IDLE_TTL_SECONDS, 600.0)
 
     def test_dictation_passes_the_vocabulary_to_the_transcriber_only_for_dictation(self) -> None:
         seen: list = []
@@ -1397,31 +1288,51 @@ class TranslationProviderTest(unittest.TestCase):
                 mode=mode, session_id="s", device_id="d", output_device_id="", source_lang="zh-TW", target_lang="zh-TW",
                 stt_model="sensevoice", translate_model="disabled", chunk_ms=400, partial_stable_ms=500,
                 dictation_initial_prompt_text="Claude, GitHub", dictation_dictionary_text="TypeScript <= type script",
-                dictation_hotwords="NBA, PRD",
+                dictation_hotwords="API, SDK",
             )
 
         with patch.object(sidecar_module, "SenseVoiceTranscriber", FakeTranscriber):
             sidecar_module.get_streaming_transcriber(config("dictation"), announce=False)
             sidecar_module.get_streaming_transcriber(config("subtitle"), announce=False)
-        self.assertEqual(seen, [["NBA", "PRD", "Claude", "GitHub", "TypeScript"], None])
+        self.assertEqual(seen, [["API", "SDK", "Claude", "GitHub", "TypeScript"], None])
 
-    # ---- Qwen3-ASR as a regular dictation engine (stt_model "qwen3-asr") ----
+    # ---- TEA-ASR 1.1 (stt_model "tea-asr") ----
 
-    def _qwen3_engine_config(self, **overrides):
-        values = dict(
-            mode="dictation", session_id="q3", device_id="d", output_device_id="", source_lang="zh-TW", target_lang="zh-TW",
-            stt_model="qwen3-asr", translate_model="disabled", chunk_ms=400, partial_stable_ms=500,
-            dictation_initial_prompt_text="Claude, GitHub", dictation_dictionary_text="TypeScript <= type script",
-            dictation_hotwords="NBA, PRD",
-        )
-        values.update(overrides)
-        return sidecar_module.SessionConfig(**values)
+    def _tea_fake(self, runs: list, texts: list, error_text: str | None = None):
+        fake = self._qwen3_fake([], runs)
 
-    def test_the_qwen3_engine_loads_the_model_from_the_model_directory_and_feeds_it_the_vocabulary(self) -> None:
+        class OutputTruncated(RuntimeError):
+            partial_result = None
+
+        class FakeSession:
+            def run(self, pcm, **kwargs):
+                runs.append(kwargs)
+                result = type("Result", (), {"text": texts[0], "language": "zh"})()
+                if error_text is not None:
+                    error = OutputTruncated("output repetition")
+                    error.partial_result = type("Result", (), {"text": error_text, "language": "zh"})()
+                    raise error
+                return result
+
+        fake.Model.session = lambda self: FakeSession()
+        fake.OutputTruncated = OutputTruncated
+        return fake
+
+    def test_tea_asr_forces_chinese_strips_private_use_marks_and_keeps_a_truncated_partial(self) -> None:
+        runs: list = []
+        audio = np.zeros(1600, dtype=np.float32)
+        with patch.dict(sys.modules, {"transcribe_cpp": self._tea_fake(runs, ["今天\ue210開會\ue432"])}):
+            text, language = sidecar_module.TeaAsrModel("model.gguf").new_session(["API"]).recognize(audio)
+        self.assertEqual((text, language), ("今天開會", "zh"))
+        self.assertEqual(runs[0], {"prompt": sidecar_module.QWEN3_CONTEXT_PROMPT, "vocabulary": ["API"], "language": "zh"})
+        with patch.dict(sys.modules, {"transcribe_cpp": self._tea_fake([], ["unused"], error_text="重複\ue001前的文字")}):
+            text, _language = sidecar_module.TeaAsrModel("model.gguf").new_session(None).recognize(audio)
+        self.assertEqual(text, "重複前的文字")
+
+    def test_the_tea_engine_takes_dictation_hot_words_and_the_meeting_dictionary(self) -> None:
         import os
         import tempfile
 
-        created: list = []
         runs: list = []
         seen: list = []
 
@@ -1429,24 +1340,29 @@ class TranslationProviderTest(unittest.TestCase):
             def __init__(self, min_silence_duration=0.3, vocabulary=None, session=None):
                 seen.append(session)
 
-        sidecar_module.reset_qwen3_model_cache()
-        self.addCleanup(sidecar_module.reset_qwen3_model_cache)
+        sidecar_module.reset_tea_asr_model_cache()
+        self.addCleanup(sidecar_module.reset_tea_asr_model_cache)
         with tempfile.TemporaryDirectory() as directory:
-            open(os.path.join(directory, sidecar_module.QWEN3_MODEL_FILE), "wb").close()
+            open(os.path.join(directory, sidecar_module.TEA_ASR_MODEL_FILE), "wb").close()
             with patch.object(sidecar_module, "MODEL_BASE_DIR", directory), \
                     patch.dict(os.environ, {}, clear=False), \
-                    patch.dict(sys.modules, {"transcribe_cpp": self._qwen3_fake(created, runs)}), \
+                    patch.dict(sys.modules, {"transcribe_cpp": self._tea_fake(runs, ["好的"])}), \
                     patch.object(sidecar_module, "SenseVoiceTranscriber", FakeTranscriber):
-                os.environ.pop("BICAPTION_QWEN3_GGUF", None)
-                sidecar_module.get_streaming_transcriber(self._qwen3_engine_config(), announce=False)
-                sidecar_module.get_streaming_transcriber(self._qwen3_engine_config(), announce=False)
-                seen[0].recognize(__import__("numpy").zeros(1600, dtype="float32"))
-        self.assertEqual(created, [os.path.join(directory, sidecar_module.QWEN3_MODEL_FILE)], "the model is loaded once and shared")
-        self.assertIsNot(seen[0], seen[1], "each session gets its own Qwen3 session")
-        self.assertEqual(runs[0]["vocabulary"], ["NBA", "PRD", "Claude", "GitHub", "TypeScript"])
-        self.assertEqual(runs[0]["prompt"], sidecar_module.QWEN3_CONTEXT_PROMPT)
+                os.environ.pop(sidecar_module.TEA_ASR_GGUF_PATH_ENV, None)
+                sidecar_module.get_streaming_transcriber(self._qwen3_engine_config(stt_model="tea-asr"), announce=False)
+                sidecar_module.get_streaming_transcriber(self._qwen3_engine_config(
+                    stt_model="tea-asr", mode="meeting", dictation_hotwords="", dictation_initial_prompt_text="",
+                    dictation_dictionary_text="", meeting_dictionary_text="Kubernetes <= cube"), announce=False)
+                for session in seen:
+                    session.recognize(np.zeros(1600, dtype=np.float32))
+                self.assertFalse(sidecar_module.release_idle_tea_asr_model(0), "a live session keeps the model open")
+                seen.clear()
+                del session
+                self.assertTrue(sidecar_module.release_idle_tea_asr_model(0))
+        self.assertEqual(runs[0]["vocabulary"], ["API", "SDK", "Claude", "GitHub", "TypeScript"])
+        self.assertEqual(runs[1]["vocabulary"], ["Kubernetes"])
 
-    def test_a_missing_qwen3_model_is_reported_and_dictation_falls_back_to_sensevoice(self) -> None:
+    def test_a_missing_tea_model_is_reported_and_falls_back_to_sensevoice(self) -> None:
         import os
         import tempfile
 
@@ -1457,44 +1373,233 @@ class TranslationProviderTest(unittest.TestCase):
             def __init__(self, min_silence_duration=0.3, vocabulary=None, session=None):
                 built.append(session)
 
-        sidecar_module.reset_qwen3_model_cache()
+        sidecar_module.reset_tea_asr_model_cache()
         with tempfile.TemporaryDirectory() as directory, patch.object(sidecar_module, "MODEL_BASE_DIR", directory), \
                 patch.object(sidecar_module, "emit", side_effect=emitted.append), \
+                patch.object(sidecar_module, "APPLE_STT_BIN", os.path.join(directory, "no-apple-stt")), \
                 patch.object(sidecar_module, "SenseVoiceTranscriber", FakeTranscriber):
-            os.environ.pop("BICAPTION_QWEN3_GGUF", None)
-            transcriber = sidecar_module.get_streaming_transcriber(self._qwen3_engine_config(), announce=True)
-        self.assertIsInstance(transcriber, FakeTranscriber)
-        self.assertEqual(built, [None], "the fallback is the ordinary SenseVoice recogniser")
+            os.environ.pop(sidecar_module.TEA_ASR_GGUF_PATH_ENV, None)
+            sidecar_module.get_streaming_transcriber(self._qwen3_engine_config(stt_model="tea-asr"), announce=True)
+        self.assertEqual(built, [None])
         errors = [event for event in emitted if event.get("type") == "error"]
-        self.assertEqual(errors[0]["code"], "qwen3_asr_unavailable")
+        self.assertEqual(errors[0]["code"], "tea_asr_unavailable")
         self.assertTrue(errors[0]["recoverable"])
-        self.assertIn("SenseVoice", errors[0]["message"])
+        self.assertIn("找不到 TEA-ASR 模型檔", errors[0]["message"])
 
-    def test_the_standalone_qwen3_model_is_released_after_three_idle_minutes(self) -> None:
+    def test_dictation_falls_back_to_apple_speech_when_neither_tea_nor_sensevoice_is_there(self) -> None:
         import os
         import tempfile
 
-        sidecar_module.reset_qwen3_model_cache()
-        self.addCleanup(sidecar_module.reset_qwen3_model_cache)
+        emitted: list = []
+
+        class FakeApple:
+            def __init__(self, source_lang="", partial_stable_ms=0, contextual_strings=None):
+                self.locale = source_lang
+
+            def start(self):
+                pass
+
+        sidecar_module.reset_tea_asr_model_cache()
         with tempfile.TemporaryDirectory() as directory:
-            open(os.path.join(directory, sidecar_module.QWEN3_MODEL_FILE), "wb").close()
+            helper = os.path.join(directory, "apple-stt")
+            open(helper, "w").close()
             with patch.object(sidecar_module, "MODEL_BASE_DIR", directory), \
-                    patch.dict(sys.modules, {"transcribe_cpp": self._qwen3_fake([], [])}), \
-                    patch.object(sidecar_module.time, "monotonic", return_value=500.0):
-                os.environ.pop("BICAPTION_QWEN3_GGUF", None)
-                sidecar_module.get_qwen3_model()
-            with patch.object(sidecar_module.time, "monotonic", return_value=500.0 + 179):
-                self.assertFalse(sidecar_module.release_idle_qwen3_model())
-            with patch.object(sidecar_module.time, "monotonic", return_value=500.0 + 181):
-                self.assertTrue(sidecar_module.release_idle_qwen3_model())
-                self.assertFalse(sidecar_module.release_idle_qwen3_model())
+                    patch.object(sidecar_module, "SENSEVOICE_MODEL_DIR", os.path.join(directory, "sensevoice")), \
+                    patch.object(sidecar_module, "APPLE_STT_BIN", helper), \
+                    patch.object(sidecar_module, "AppleSttTranscriber", FakeApple), \
+                    patch.object(sidecar_module, "emit", side_effect=emitted.append):
+                os.environ.pop(sidecar_module.TEA_ASR_GGUF_PATH_ENV, None)
+                transcriber = sidecar_module.get_streaming_transcriber(
+                    self._qwen3_engine_config(stt_model="tea-asr", source_lang="zh-TW"), announce=False)
+        self.assertIsInstance(transcriber, FakeApple)
+        self.assertEqual([event["code"] for event in emitted], ["tea_asr_unavailable", "apple_stt_fallback"])
+
+    def test_a_segmentation_change_keeps_the_meeting_engine(self) -> None:
+        transcriber = type("T", (), {"recognizer": object()})()
+        self.assertEqual(sidecar_module._recognizer_of(transcriber), {"session": transcriber.recognizer})
+        self.assertEqual(sidecar_module._recognizer_of(object()), {})
+
+    def test_update_session_hands_the_meeting_recognizer_to_both_new_transcribers(self) -> None:
+        app = SidecarApp()
+        app.active = True
+        app.config = types.SimpleNamespace(
+            mode="meeting", source_lang="zh-TW", target_lang="zh-TW", translate_model="disabled",
+            meeting_speaker_labels_enabled=True, partial_stable_ms=180, session_id="session-keep-engine",
+        )
+
+        class FakeTranscriber:
+            def __init__(self, min_silence_duration: float = 0.3, session=None) -> None:
+                self.min_silence_duration = min_silence_duration
+                self.recognizer = session if session is not None else "sensevoice-default"
+                self._segment_counter = 0
+
+        app.meeting_mic_transcriber = FakeTranscriber(session="tea-mic")
+        app.meeting_system_transcriber = FakeTranscriber(session="tea-system")
+        with patch.object(sidecar_module, "SenseVoiceTranscriber", FakeTranscriber):
+            app.update_session({"mode": "meeting", "partialStableMs": 120})
+        self.assertEqual(app.meeting_mic_transcriber.recognizer, "tea-mic")
+        self.assertEqual(app.meeting_system_transcriber.recognizer, "tea-system")
+        self.assertEqual(app.meeting_mic_transcriber.min_silence_duration, 0.12)
+
+    def test_tea_asr_reports_chinese_and_converts_stray_simplified_characters(self) -> None:
+        class Converter:
+            def __init__(self, config: str) -> None:
+                pass
+
+            def convert(self, text: str) -> str:
+                return text.replace("开会", "開會")
+
+        fake = self._tea_fake([], ["今天开会"])
+        fake.Model.session = lambda self: type("S", (), {
+            "run": lambda self, pcm, **kwargs: type("Result", (), {"text": "今天开会", "language": ""})()})()
+        with patch.dict(sys.modules, {"transcribe_cpp": fake}), patch.object(sidecar_module, "OpenCC", Converter):
+            text, language = sidecar_module.TeaAsrModel("model.gguf").new_session([]).recognize(
+                np.zeros(1600, dtype=np.float32))
+        self.assertEqual((text, language), ("今天開會", "zh"))
+
+    def test_tea_asr_limits_translation_to_chinese_and_english(self) -> None:
+        for engine, expected in (("tea-asr", ["en", "zh-Hant", "zh-Hans"]), ("breeze-gguf", None), ("sensevoice", None)):
+            app = SidecarApp()
+            app.config = types.SimpleNamespace(translate_model="apple-translation", stt_model=engine, mode="meeting")
+            app.translator = None
+            seen: list = []
+            with patch.object(sidecar_module, "AppleTranslationProvider", lambda **kwargs: seen.append(kwargs) or object()):
+                app._sync_translator()
+            self.assertEqual(seen, [{"source_languages": expected}], engine)
+
+    def test_loading_tea_releases_idle_gguf_models_and_the_reverse(self) -> None:
+        released: list = []
+
+        def spy(name):
+            return lambda ttl_seconds=None: released.append((name, ttl_seconds))
+
+        class Loaded:
+            def __init__(self, path: str) -> None:
+                pass
+
+            def close(self) -> None:
+                pass
+
+        cases = (
+            ("get_tea_asr_model", "TeaAsrModel", "_tea_asr_model", [("breeze", 0)]),
+            ("get_breeze_gguf_model", "BreezeGgufModel", "_breeze_gguf_model", [("tea", 0)]),
+        )
+        for getter, model_class, cache, expected in cases:
+            released.clear()
+            with patch.object(sidecar_module, model_class, Loaded), patch.object(sidecar_module, cache, None), \
+                    patch.object(sidecar_module, "release_idle_breeze_gguf_model", spy("breeze")), \
+                    patch.object(sidecar_module, "release_idle_tea_asr_model", spy("tea")), \
+                    patch.object(sidecar_module, "_close_model_at_exit", lambda model: None), \
+                    patch.object(sidecar_module.os.path, "isfile", lambda path: True):
+                getattr(sidecar_module, getter)()
+                getattr(sidecar_module, getter)()  # already loaded: nothing to make room for
+            self.assertEqual(released, expected, getter)
+
+    def test_a_model_a_session_still_holds_is_not_released_to_make_room(self) -> None:
+        class Busy:
+            def in_use(self) -> bool:
+                return True
+
+            def close(self) -> None:
+                raise AssertionError("closed under a live session")
+
+        busy = Busy()
+        with patch.object(sidecar_module, "_tea_asr_model", busy):
+            self.assertFalse(sidecar_module.release_idle_tea_asr_model(0))
+
+    def test_a_recognition_failure_is_reported_once_and_the_stream_goes_on(self) -> None:
+        app = SidecarApp()
+        app.meeting_samples_fed = {"microphone": 0}
+        calls: list = []
+
+        class Failing:
+            def feed_audio(self, incoming, base_time_ms):
+                calls.append(base_time_ms)
+                raise MemoryError("out of memory")
+
+        events: list = []
+        lines: list = []
+        with patch.object(sidecar_module, "emit", events.append), patch.object(sidecar_module, "trace_debug", lines.append):
+            for _ in range(3):
+                app._feed_meeting_transcriber("microphone", np.zeros(1600, dtype=np.float32), Failing(), 0)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual([(event["type"], event["code"], event["recoverable"]) for event in events],
+                         [("error", "recognition_failed", True)])
+        self.assertIn("Traceback", lines[0])
+
+    def test_a_tea_fallback_translates_every_language_and_replaces_the_narrow_translator(self) -> None:
+        app = SidecarApp()
+        app.translator = None
+        seen: list = []
+
+        def provider(**kwargs):
+            seen.append(kwargs["source_languages"])
+            return object()
+
+        def config(fell_back):
+            return types.SimpleNamespace(translate_model="apple-translation", stt_model="tea-asr", mode="meeting",
+                                         engine_fell_back=fell_back)
+
+        with patch.object(sidecar_module, "AppleTranslationProvider", provider):
+            for fell_back in (False, False, True, False):
+                app.config = config(fell_back)
+                app._sync_translator()
+        narrow = ["en", "zh-Hant", "zh-Hans"]
+        self.assertEqual(seen, [narrow, None, narrow])
+        self.assertTrue(sidecar_module.zh_en_only(config(False)))
+        self.assertFalse(sidecar_module.zh_en_only(config(True)))
+
+    def test_a_tea_engine_that_cannot_load_marks_the_session_as_fallen_back(self) -> None:
+        config = self._qwen3_engine_config(mode="meeting", stt_model="tea-asr", meeting_dictionary_text="")
+
+        def unavailable():
+            raise RuntimeError("no model")
+
+        with patch.object(sidecar_module, "get_tea_asr_model", unavailable), \
+                patch.object(sidecar_module, "SenseVoiceTranscriber", lambda **kwargs: object()), \
+                patch.object(sidecar_module, "emit", lambda event: None):
+            sidecar_module.get_streaming_transcriber(config, announce=False)
+        self.assertTrue(config.engine_fell_back)
+
+    def test_the_dictation_stream_keeps_running_after_a_recognition_failure(self) -> None:
+        app = SidecarApp()
+        app.config = types.SimpleNamespace(mode="dictation")
+        app.dictation_audio_buffer = []
+        blocks = [np.zeros(1600, dtype=np.float32), np.zeros(1600, dtype=np.float32), np.zeros(0, dtype=np.float32)]
+        fed: list = []
+
+        class Failing:
+            def feed_audio(self, incoming, base_time_ms):
+                fed.append(incoming.size)
+                raise MemoryError()
+
+        app.capture = types.SimpleNamespace(drain=lambda: blocks.pop(0), level=0.0)
+        app.transcriber = Failing()
+        app._emit_metrics = lambda **kwargs: None  # reads the real capture queue when a block takes a millisecond
+        app.stop_event.set()
+        events: list = []
+        with patch.object(sidecar_module, "emit", events.append), patch.object(sidecar_module, "trace_debug", lambda line: None):
+            app._stream_loop()
+        self.assertEqual(fed, [1600, 1600])
+        errors = [event for event in events if event["type"] == "error"]
+        self.assertEqual([event["message"] for event in errors], ["有一段語音沒有辨識到，文字可能不完整（MemoryError）"])
+
+    def _qwen3_engine_config(self, **overrides):
+        values = dict(
+            mode="dictation", session_id="q3", device_id="d", output_device_id="", source_lang="zh-TW", target_lang="zh-TW",
+            stt_model="sensevoice", translate_model="disabled", chunk_ms=400, partial_stable_ms=500,
+            dictation_initial_prompt_text="Claude, GitHub", dictation_dictionary_text="TypeScript <= type script",
+            dictation_hotwords="API, SDK",
+        )
+        values.update(overrides)
+        return sidecar_module.SessionConfig(**values)
 
     # ---- Breeze ASR 25 GGUF as a dictation engine (stt_model "breeze-gguf") ----
 
     def _breeze_gguf_config(self):
         return self._qwen3_engine_config(stt_model="breeze-gguf")
 
-    def test_the_breeze_gguf_engine_shares_one_model_and_forces_mandarin_without_prompt_or_hotwords(self) -> None:
+    def test_the_breeze_gguf_engine_shares_one_model_forces_mandarin_and_feeds_the_vocabulary_as_the_whisper_initial_prompt(self) -> None:
         import os
         import tempfile
 
@@ -1519,7 +1624,34 @@ class TranslationProviderTest(unittest.TestCase):
                 seen[0].recognize(__import__("numpy").zeros(1600, dtype="float32"))
         self.assertEqual(created, [os.path.join(directory, sidecar_module.BREEZE_GGUF_MODEL_FILE)])
         self.assertIsNot(seen[0], seen[1])
-        self.assertEqual(runs, [{"language": "zh"}], "Breeze got no prompt or vocabulary, only the language")
+        self.assertEqual(len(runs), 1)
+        self.assertEqual(runs[0]["language"], "zh")
+        self.assertEqual(
+            runs[0]["family"].initial_prompt, "API、SDK、Claude、GitHub、TypeScript",
+            "hot-words first, then the prompt terms, then the dictionary spellings, as one Whisper initial prompt",
+        )
+
+    def test_the_breeze_gguf_prompt_keeps_whole_terms_in_priority_order_within_the_cap(self) -> None:
+        build = sidecar_module.build_breeze_gguf_prompt
+        self.assertEqual(build(None), "")
+        self.assertEqual(build([]), "")
+        self.assertEqual(build(["API", "SDK", "Redis"], max_chars=9), "API、SDK", "a term that would cross the cap is dropped whole")
+        self.assertEqual(build(["先", "後"], max_chars=1), "先")
+
+    def test_the_breeze_gguf_session_without_vocabulary_sends_only_the_language(self) -> None:
+        runs: list = []
+
+        class FakeResult:
+            text = "你好"
+            language = "zh"
+
+        class FakeSession:
+            def run(self, pcm, **kwargs):
+                runs.append(kwargs)
+                return FakeResult()
+
+        sidecar_module.BreezeGgufSession(FakeSession()).recognize(__import__("numpy").zeros(1600, dtype="float32"))
+        self.assertEqual(runs, [{"language": "zh"}])
 
     def test_a_missing_breeze_gguf_model_is_reported_and_dictation_falls_back_to_sensevoice(self) -> None:
         import os
@@ -1630,26 +1762,26 @@ class TranslationProviderTest(unittest.TestCase):
 
         return FakeModule
 
-    def test_idle_release_really_frees_the_qwen3_model_not_just_the_cache_entry(self) -> None:
+    def test_idle_release_really_frees_the_tea_asr_model_not_just_the_cache_entry(self) -> None:
         import gc
         import os
         import tempfile
         import weakref
 
         created: list = []
-        sidecar_module.reset_qwen3_model_cache()
-        self.addCleanup(sidecar_module.reset_qwen3_model_cache)
+        sidecar_module.reset_tea_asr_model_cache()
+        self.addCleanup(sidecar_module.reset_tea_asr_model_cache)
         with tempfile.TemporaryDirectory() as directory:
-            open(os.path.join(directory, sidecar_module.QWEN3_MODEL_FILE), "wb").close()
+            open(os.path.join(directory, sidecar_module.TEA_ASR_MODEL_FILE), "wb").close()
             with patch.object(sidecar_module, "MODEL_BASE_DIR", directory), \
                     patch.dict(sys.modules, {"transcribe_cpp": self._closing_fake(created)}), \
                     patch.object(sidecar_module.time, "monotonic", return_value=100.0):
-                os.environ.pop("BICAPTION_QWEN3_GGUF", None)
-                model = sidecar_module.get_qwen3_model()
+                os.environ.pop("BICAPTION_TEA_ASR_GGUF", None)
+                model = sidecar_module.get_tea_asr_model()
         reference = weakref.ref(model)
         del model
         with patch.object(sidecar_module.time, "monotonic", return_value=100.0 + 181):
-            self.assertTrue(sidecar_module.release_idle_qwen3_model())
+            self.assertTrue(sidecar_module.release_idle_tea_asr_model())
         gc.collect()
         self.assertTrue(created[0].closed, "the native model is closed when the cache lets go of it")
         self.assertIsNone(reference(), "nothing (atexit included) may keep the model object alive after the release")
@@ -1660,21 +1792,21 @@ class TranslationProviderTest(unittest.TestCase):
         import tempfile
 
         created: list = []
-        sidecar_module.reset_qwen3_model_cache()
-        self.addCleanup(sidecar_module.reset_qwen3_model_cache)
+        sidecar_module.reset_tea_asr_model_cache()
+        self.addCleanup(sidecar_module.reset_tea_asr_model_cache)
         with tempfile.TemporaryDirectory() as directory:
-            open(os.path.join(directory, sidecar_module.QWEN3_MODEL_FILE), "wb").close()
+            open(os.path.join(directory, sidecar_module.TEA_ASR_MODEL_FILE), "wb").close()
             with patch.object(sidecar_module, "MODEL_BASE_DIR", directory), \
                     patch.dict(sys.modules, {"transcribe_cpp": self._closing_fake(created)}), \
                     patch.object(sidecar_module.time, "monotonic", return_value=100.0):
-                os.environ.pop("BICAPTION_QWEN3_GGUF", None)
-                session = sidecar_module.get_qwen3_model().new_session(None)
+                os.environ.pop("BICAPTION_TEA_ASR_GGUF", None)
+                session = sidecar_module.get_tea_asr_model().new_session(None)
         with patch.object(sidecar_module.time, "monotonic", return_value=100.0 + 900):
-            self.assertFalse(sidecar_module.release_idle_qwen3_model(), "a long dictation must not lose its model")
+            self.assertFalse(sidecar_module.release_idle_tea_asr_model(), "a long dictation must not lose its model")
             self.assertFalse(created[0].closed)
             del session
             gc.collect()
-            self.assertTrue(sidecar_module.release_idle_qwen3_model())
+            self.assertTrue(sidecar_module.release_idle_tea_asr_model())
         self.assertTrue(created[0].closed)
 
     def test_idle_release_also_frees_the_sensevoice_gguf_model(self) -> None:
@@ -2185,18 +2317,6 @@ class VadSegmenterTest(unittest.TestCase):
                 patch.object(sidecar_module, "VadSegmenter", return_value="sherpa") as fallback:
             self.assertEqual(sidecar_module.make_vad_segmenter(0.5), "sherpa")
         fallback.assert_called_once_with(0.5)
-
-    def test_breeze_meeting_chunks_use_segment_timestamps(self) -> None:
-        transcriber = object.__new__(BreezeAsrMeetingTranscriber)
-        transcriber._source_lang = "zh"
-        transcriber._segment_counter = 0
-        transcriber._failure_reported = False
-        segment = sidecar_module.VadSegment(
-            samples=np.zeros(8_000, dtype=np.float32), speech_samples=6_000, start_ms=1_200, end_ms=1_575,
-        )
-        with patch.object(sidecar_module, "transcribe_breeze_asr_in_process", return_value={"text": "會議字幕", "language": "zh"}):
-            chunks = transcriber._transcribe_segments([segment])
-        self.assertEqual((chunks[0].started_at_ms, chunks[0].ended_at_ms), (1_200, 1_575))
 
 
 if __name__ == "__main__":

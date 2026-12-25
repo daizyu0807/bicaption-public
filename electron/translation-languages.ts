@@ -6,8 +6,8 @@ function normalize(value: string): string {
 export function getTranslationPairs(source: string, target: string, model = ''): Array<[string,string]> | null {
   source = normalize(source); target = normalize(target);
   if (!languages.includes(target)) return null;
-  // Breeze handles Chinese/English mixing; translation source is detected per fragment.
-  const sources = model === 'breeze-asr-25' ? ['en','zh-TW']
+  // Breeze and TEA-ASR handle Chinese/English mixing; translation source is detected per fragment.
+  const sources = model === 'tea-asr' ? ['en','zh-TW']
     : source === 'auto' ? languages : languages.includes(source) ? [source] : null;
   return sources?.filter(from => from !== target).map(from => [from,target]) ?? null;
 }

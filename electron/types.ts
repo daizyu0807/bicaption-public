@@ -1,3 +1,4 @@
+import type { EngineChange } from './pruned-engines.js';
 /** `paused`: a meeting that is still open but not listening. */
 export type SessionState = 'idle' | 'connecting' | 'streaming' | 'paused' | 'error' | 'stopped';
 export type SessionMode = 'subtitle' | 'dictation' | 'meeting';
@@ -13,6 +14,8 @@ export interface DictationHotkeyEvent {
   keyCode?: number;
   modifiers?: Record<string, boolean>;
   cancelled?: boolean;
+  /** A release the helper worked out from the key state because the event itself never came. */
+  recovered?: boolean;
   trusted?: boolean;
   message?: string;
 }
@@ -93,6 +96,8 @@ export interface PartialCaptionEvent extends SessionScopedEvent {
   sourceText: string;
   startedAtMs: number;
   updatedAtMs: number;
+  /** Meetings with two sources: whose live words these are (each source has its own recognizer). */
+  source?: 'microphone' | 'system';
 }
 
 export interface FinalCaptionEvent extends SessionScopedEvent {
@@ -234,6 +239,47 @@ export interface MeetingCopilotInsightsResult {
   partial?: boolean;
 }
 
+export interface MeetingFullNotesRequest {
+  transcriptText: string;
+  targetLang: string;
+}
+
+export interface MeetingFullNotesResult {
+  /** The notes, as Markdown: one "## " section per topic, and a "## 下一步" section when someone committed to something. */
+  markdown: string;
+  /** How the transcript was read: parts summarised, then merged. `reducedLevels` counts the extra merge rounds. */
+  coverage: { totalChars: number; analyzedChars: number; parts: number; failedParts: number; reducedLevels: number };
+  /** Some part failed, so the notes do not cover the whole meeting. */
+  partial: boolean;
+  /** Numbers in the notes that appear nowhere in the transcript: a sign the model made something up. */
+  unverifiedNumbers: string[];
+}
+
+export interface MeetingRetranscribeMeta {
+  /** The candidate is only a proposal: the original transcript is never changed. */
+  status: 'CANDIDATE';
+  transcriptFile: string;
+  audioFile: string;
+  engine: string;
+  /** 'aligned', or why the old transcript's clock and the recording disagree (labels are then only a guess). */
+  alignment: string;
+  segments: number;
+  /** Segments whose speaker label is 未定 or 混合. */
+  undecidedLabels: number;
+  oldSegments: number;
+  audioSeconds: number;
+  elapsedSeconds: number;
+  peakRssMb: number;
+  createdAt: string;
+}
+
+export interface MeetingRetranscribeResult {
+  candidatePath: string;
+  meta: MeetingRetranscribeMeta;
+  /** The candidate as `[HH:MM:SS] label: text` lines, ready for the notes feature. */
+  transcriptText: string;
+}
+
 export interface MeetingReportRequest {
   transcriptId: string;
   transcriptText?: string;
@@ -303,6 +349,7 @@ export interface AppSettings {
   subtitleDeviceId: string;
   dictationDeviceId: string;
   dictationEnabled: boolean;
+  dictationWarmMicEnabled: boolean;
   outputDeviceId: string;
   dictationSttModel: string;
   dictationSourceLang: string;
@@ -350,6 +397,8 @@ export interface AppSettings {
   meetingSourceLang: string;
   meetingTargetLang: string;
   meetingSttModel: string;
+  /** Engines that replaced removed ones, shown once until the user dismisses it. */
+  engineMigrationNotice: EngineChange[];
   meetingTranslateModel: string;
   meetingSpeakerLabelsEnabled: boolean;
   /** Apply the personal dictionary (dictation settings) to live meeting text and imported audio. */
@@ -374,6 +423,8 @@ export interface AppSettings {
   meetingLocalSpeakerEnrolledAtMs: number;
   meetingNotesPrompt: string;
   meetingSaveTranscript: boolean;
+  /** While a meeting runs, summarise its finished parts in the background so the final notes are quick. */
+  meetingLiveNotes: boolean;
   meetingTranscriptDirectory: string;
   saveEnabled: boolean;
   saveDirectory: string;
@@ -393,22 +444,24 @@ export interface OverlayBounds {
   height: number;
 }
 
+/** A downloaded model of a removed engine that is still on disk. */
+export interface RetiredModel { key: string; name: string; bytes: number }
+
 export interface ModelStatus {
   sensevoice: boolean;
-  breezeAsr: boolean;
-  breezeAsrRuntime: boolean;
-  qwen3Asr: boolean;
-  qwen3AsrRuntime: boolean;
   breezeGguf: boolean;
   breezeGgufRuntime: boolean;
+  teaAsr: boolean;
+  teaAsrRuntime: boolean;
   vad: boolean;
   speakerEmbedding: boolean;
   ffmpeg: boolean;
   ready: boolean;
+  retired: RetiredModel[];
 }
 
 export interface ModelDownloadProgress {
-  stage: 'sensevoice' | 'breeze-asr-25' | 'qwen3-asr' | 'breeze-gguf' | 'vad' | 'speaker' | 'extracting';
+  stage: 'sensevoice' | 'breeze-gguf' | 'tea-asr' | 'vad' | 'speaker' | 'extracting';
   percent: number;
   downloadedMB: number;
   totalMB: number;
@@ -420,6 +473,8 @@ export interface AppleIntelligenceReply {
   reason?: string;
   supportsChinese?: boolean;
   supportsEnglish?: boolean;
+  /** Tokens the system model reads and writes at once (reported by `--status`). */
+  contextSize?: number;
 }
 
 export interface AppleTranslationStatus {
@@ -437,11 +492,12 @@ export interface DictationStoredCorrection extends DictationCorrectionPair {
   firstAtMs: number;
   lastAtMs: number;
   promoted: boolean;
+  pending?: boolean;
 }
 
 export interface DictationCorrectionOutcome {
   pairs: DictationCorrectionPair[];
-  promoted: DictationCorrectionPair[];
+  ready: DictationCorrectionPair[];
   skipped: Array<DictationCorrectionPair & { reason: 'duplicate' | 'conflict' }>;
   dictionaryEnabled: boolean;
 }

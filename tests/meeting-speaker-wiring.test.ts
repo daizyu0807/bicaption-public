@@ -9,8 +9,7 @@ test('the speaker model download is pinned to the file that was benchmarked and 
   assert.match(downloader, /SPEAKER_MODEL_FILE = '3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced\.onnx'/);
   assert.match(downloader, /SPEAKER_MODEL_SHA256 = 'aa3cfc16963a10586a9393f5035d6d6b57e98d358b347f80c2a30bf4f00ceba2'/);
   assert.match(downloader, /speaker: \{[^}]*sha256: SPEAKER_MODEL_SHA256/);
-  // A mismatching file must be deleted and reported, never kept.
-  assert.match(downloader, /actual !== entry\.sha256\) \{\s*rmSync\(target, \{ force: true \}\);\s*throw new Error/);
+  // What happens to a mismatching file is tested by behaviour in model-downloader.test.ts.
   assert.match(downloader, /speakerEmbedding = existsSync\(join\(this\.pythonDir, SPEAKER_MODEL_FILE\)\)/);
 });
 

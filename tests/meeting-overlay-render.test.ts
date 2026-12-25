@@ -28,7 +28,7 @@ function render(overlayMode: 'meeting' | 'hidden', overrides: Partial<AppSetting
   return renderToStaticMarkup(createElement(OverlayView, {
     viewState: initialViewState,
     meetingViewState: {
-      entries: meeting.entries ?? entries, partial: meeting.partial ?? null, sessionState: 'streaming', activeSessionId: 'm1',
+      entries: meeting.entries ?? entries, partial: meeting.partial ?? null, partials: {}, sessionState: 'streaming', activeSessionId: 'm1',
       lastError: null, lastErrorCode: null, clearEntries: () => {},
     },
     dictationState: initialDictationViewState,

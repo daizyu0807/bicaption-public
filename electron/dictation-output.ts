@@ -15,7 +15,8 @@ export interface DictationOutputDeps {
 }
 
 export interface DictationOutputResult {
-  status: 'copied' | 'pasted' | 'fallback';
+  /** `cancelled`: the user dropped the take, and neither the clipboard nor the target app was touched. */
+  status: 'copied' | 'pasted' | 'fallback' | 'cancelled';
   detail?: string;
 }
 
@@ -32,32 +33,45 @@ export async function deliverDictationOutput(
   deps: DictationOutputDeps,
   action: DictationOutputAction,
   text: string,
-  options: { stale?: boolean } = {},
+  options: { stale?: boolean; isCancelled?: () => boolean } = {},
 ): Promise<DictationOutputResult> {
   const { clipboard } = deps;
+  // The log gets a reason code only: the fallback detail shown to the user names windows and apps.
+  const done = (status: DictationOutputResult['status'], reason?: string) =>
+    deps.trace(`dictation output action=${action} status=${status}${reason ? ` reason=${reason}` : ''}`);
   if (action === 'copy') {
     clipboard.writeText(text);
+    done('copied');
     return { status: 'copied' };
   }
   if (options.stale) {
     clipboard.writeText(text);
+    done('fallback', 'stale_session');
     return { status: 'fallback', detail: await deps.describeFallback('stale_session') };
   }
   const allowed = await deps.checkPasteAllowed();
+  // The focus checks above take a while, long enough for the user to press the X.
+  if (options.isCancelled?.()) {
+    done('cancelled');
+    return { status: 'cancelled' };
+  }
   if (!allowed.ok) {
     deps.trace(`dictation paste_blocked reason=${allowed.reason}`);
     clipboard.writeText(text);
+    done('fallback', allowed.reason);
     return { status: 'fallback', detail: await deps.describeFallback(allowed.reason) };
   }
   const snapshot = action === 'paste' ? snapshotClipboard(clipboard) : null;
   clipboard.writeText(text);
   const sent = await deps.sendPasteShortcut();
   if (!sent) {
+    done('fallback', 'paste_failed');
     return { status: 'fallback', detail: await deps.describeFallback('paste_failed') };
   }
   if (snapshot) {
     await deps.sleep(PASTE_SETTLE_MS);
     deps.trace(`dictation clipboard_restore result=${restoreClipboard(clipboard, snapshot, text)}`);
   }
+  done('pasted');
   return { status: 'pasted', detail: 'Paste shortcut sent to foreground app.' };
 }

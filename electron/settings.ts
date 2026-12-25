@@ -4,6 +4,8 @@ import { sanitizeSpeakerNames } from './speaker-names.js';
 import { resolveDictationOutputStyle } from './dictation-output-style.js';
 import type { AppSettings } from './types.js';
 import { normalizeExpectedSpeakers } from './expected-speakers.js';
+import { DEFAULT_ENGINES } from './default-engines.js';
+import { migratePrunedEngine, planEngineMigration } from './pruned-engines.js';
 
 const DEPRECATED_LOCAL_LLM_MODELS = new Set([
   'mlx-community/gemma-4-e4b-it-8bit',
@@ -19,7 +21,8 @@ function getFastDictationSttModel(sourceLang: string | undefined): string {
 }
 
 function normalizeDictationSttModel(model: string | undefined, sourceLang: string | undefined): string {
-  const candidate = migrateRetiredSttModel((model ?? '').trim(), sourceLang ?? 'en');
+  const retired = migrateRetiredSttModel((model ?? '').trim(), sourceLang ?? 'en');
+  const candidate = migratePrunedEngine('dictation', retired, sourceLang ?? 'en', false);
   if (!candidate || candidate === 'whisper-mlx' || candidate === 'moonshine') {
     return sourceLang === 'auto' ? 'groq-whisper' : 'apple-stt';
   }
@@ -28,21 +31,16 @@ function normalizeDictationSttModel(model: string | undefined, sourceLang: strin
 
 function normalizeSubtitleSttModel(model: string | undefined, sourceLang: string | undefined): string {
   const candidate = migrateRetiredSttModel((model ?? '').trim(), sourceLang ?? 'en');
-  if (sourceLang === 'auto' && candidate === 'apple-stt') {
-    return 'sensevoice';
-  }
-  if (!candidate || candidate === 'moonshine' || candidate === 'whisper-mlx' || candidate === 'groq-whisper' || candidate === 'breeze-asr-25' || candidate === 'qwen3-asr' || candidate === 'breeze-gguf') {
+  if (!candidate || candidate === 'moonshine' || candidate === 'whisper-mlx' || candidate === 'groq-whisper' || candidate === 'breeze-gguf' || candidate === 'tea-asr' || candidate === 'qwen3-asr' || candidate === 'breeze-asr-25') {
     return sourceLang === 'auto' ? 'sensevoice' : 'apple-stt';
   }
   return candidate;
 }
 
 function normalizeMeetingSttModel(model: string | undefined, sourceLang: string | undefined): string {
-  const candidate = migrateRetiredSttModel((model ?? '').trim(), sourceLang ?? 'en');
-  if (sourceLang === 'auto' && candidate === 'apple-stt') {
-    return 'sensevoice';
-  }
-  if (!candidate || candidate === 'moonshine' || candidate === 'whisper-mlx' || candidate === 'groq-whisper' || candidate === 'qwen3-asr' || candidate === 'breeze-gguf') {
+  const retired = migrateRetiredSttModel((model ?? '').trim(), sourceLang ?? 'en');
+  const candidate = migratePrunedEngine('meeting', retired, sourceLang ?? 'auto', false);
+  if (!candidate || candidate === 'moonshine' || candidate === 'whisper-mlx' || candidate === 'groq-whisper' || candidate === 'breeze-gguf') {
     return sourceLang === 'auto' ? 'sensevoice' : 'apple-stt';
   }
   return candidate;
@@ -87,8 +85,9 @@ export const defaultSettings: AppSettings = {
   subtitleDeviceId: '',
   dictationDeviceId: '__system_default__',
   dictationEnabled: false,
+  dictationWarmMicEnabled: false,
   outputDeviceId: '',
-  dictationSttModel: 'breeze-gguf',
+  dictationSttModel: DEFAULT_ENGINES.dictation,
   dictationSourceLang: 'zh-TW',
   dictationHotkey: {
     keyCode: 59,
@@ -96,7 +95,7 @@ export const defaultSettings: AppSettings = {
   },
   sourceLang: 'en',
   targetLang: 'zh-TW',
-  sttModel: 'apple-stt',
+  sttModel: DEFAULT_ENGINES.subtitle,
   translateModel: 'apple-translation',
   subtitleChunkMs: 400,
   subtitlePartialStableMs: 500,
@@ -200,7 +199,8 @@ Literal transcript:
   meetingSourceMode: 'dual',
   meetingSourceLang: 'auto',
   meetingTargetLang: 'zh-TW',
-  meetingSttModel: 'sensevoice',
+  meetingSttModel: DEFAULT_ENGINES.meeting,
+  engineMigrationNotice: [],
   meetingTranslateModel: 'disabled',
   meetingSpeakerLabelsEnabled: true,
   meetingOverlayContent: 'both',
@@ -225,6 +225,7 @@ Literal transcript:
 4. 列出待確認事項與風險
 5. 若 transcript 中有 speaker label，請保留`,
   meetingSaveTranscript: true,
+  meetingLiveNotes: false,
   meetingTranscriptDirectory: '',
   saveEnabled: false,
   saveDirectory: '',
@@ -284,6 +285,7 @@ export function loadSettings(): AppSettings {
     dictationEndpointMs: defaultSettings.dictationEndpointMs,
     dictationRewriteMode: normalizeDictationRewriteMode(stored.dictationRewriteMode),
     dictationAppleIntelligenceEnabled: stored.dictationAppleIntelligenceEnabled === true,
+    dictationWarmMicEnabled: stored.dictationWarmMicEnabled === true,
     dictationCloudApiKey: stored.dictationCloudApiKey ?? defaultSettings.dictationCloudApiKey,
     dictationCloudModel: stored.dictationCloudModel ?? defaultSettings.dictationCloudModel,
     dictationCloudLlmPrompt: stored.dictationCloudLlmPrompt ?? defaultSettings.dictationCloudLlmPrompt,
@@ -318,6 +320,7 @@ export function loadSettings(): AppSettings {
     meetingLocalSpeakerEnrolledAtMs: stored.meetingLocalSpeakerEnrolledAtMs ?? defaultSettings.meetingLocalSpeakerEnrolledAtMs,
     meetingNotesPrompt: stored.meetingNotesPrompt ?? defaultSettings.meetingNotesPrompt,
     meetingSaveTranscript: stored.meetingSaveTranscript ?? defaultSettings.meetingSaveTranscript,
+    meetingLiveNotes: stored.meetingLiveNotes ?? defaultSettings.meetingLiveNotes,
     meetingTranscriptDirectory: stored.meetingTranscriptDirectory ?? stored.saveDirectory ?? defaultSettings.meetingTranscriptDirectory,
     sttModel: subtitleSttModel,
     translateModel: normalizeSubtitleTranslateModel(subtitleSttModel, stored.translateModel ?? defaultSettings.translateModel),
@@ -329,6 +332,13 @@ export function loadSettings(): AppSettings {
   }
   current.dictationOutputStyle = resolveDictationOutputStyle(stored.dictationOutputStyle, defaultSettings.dictationOutputStyle);
   return current;
+}
+
+/** Writes the replacement for a removed engine into the settings file once, and keeps what changed until dismissed. */
+export function migratePrunedEngineSettings(teaReady: boolean): void {
+  const { patch, changes } = planEngineMigration(store.store as Partial<AppSettings>, teaReady);
+  if (!changes.length) return;
+  store.set({ ...patch, engineMigrationNotice: changes } as Partial<AppSettings>);
 }
 
 export function saveSettings(partial: Partial<AppSettings>): AppSettings {

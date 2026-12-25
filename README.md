@@ -32,24 +32,49 @@ macOS 14 以前也可以在 Finder 對 BiCaption 按右鍵選「打開」；macO
 
 - **雙語字幕**：擷取麥克風或系統音訊，在浮動視窗顯示原文與翻譯。「預覽字幕視窗」位於浮動視窗外觀設定。
 - **會議字幕**：會議進行時開啟浮動字幕視窗（可選原文＋譯文或只顯示譯文），設定視窗另有「即時」與可搜尋的「紀錄」檢視；保留原文與翻譯、區分音訊來源，可複製或匯出 txt／Markdown／SRT／VTT；選用的發言者辨識（需下載約 27 MB 模型）能把同一來源裡不同的人標成「遠端」「遠端 2」…，可點名牌為每位命名，也可選填預計人數；會議結束時會用整場資料重新分組，讓標籤更一致；會議中可「停止收音」而不結束會議，也能中途開啟翻譯；會議洞察可針對最近一段或整場，並連回逐字稿原文。
-- **語音輸入**：按住快捷鍵說話，放開後辨識並複製或貼上文字；自動補標點與問號，可選擇個人詞庫與 Apple 智慧潤飾，輸出風格可選「忠實修正」（只修正辨識錯誤）或「潤飾整理」。貼上前會確認焦點與權限，選「貼到目前視窗」時貼完會還原原本的剪貼簿。
+- **會議紀錄**：可用 Apple 智慧產生整場的「完整會議記錄」（分段整理後合併，含下一步）；會議中可選擇在背景先摘要已結束的段落。也可改用 Apple 原生語音邊說邊出字（中英夾雜與語速很快時較不準，且會議中無法暫停收音）。
+- **語音輸入**：按住快捷鍵說話，放開後辨識並複製或貼上文字；自動補標點與問號，可選擇個人詞庫與 Apple 智慧潤飾，輸出風格可選「忠實修正」（只修正辨識錯誤）或「潤飾整理」。貼上前會確認焦點與權限，選「貼到目前視窗」時貼完會還原原本的剪貼簿。啟用語音輸入時，開啟 App 後與改選引擎時會在背景預先載入所選的本地模型（已下載才會載入，並釋放其他引擎的閒置模型）；放開快捷鍵就停止收音，即使模型還在載入，已說的內容照常辨識；字幕或會議進行中按語音輸入快捷鍵，會先結束它再聽寫，在它結束前就放開或按叉叉則不會開始錄音；錄音或辨識中點動畫圖示不會收起浮動視窗；模型還在載入時就會提示麥克風已在收音。浮動視窗的叉叉在任何階段都能取消這一次，取消後不會貼上；停止麥克風卡住時會自動重新啟動辨識元件，並告知這一次沒有保留。
+- **語音輸入的輔助功能**：「麥克風待命」（預設關閉）讓麥克風保持開啟，連同按下快捷鍵前約 0.45 秒一起辨識；開啟時麥克風指示會一直亮著，聲音只暫存在記憶體；關閉後麥克風隨即關閉，若當下正在用它聽寫，則在該次結束時關閉。選單可「複製最近的語音輸入」。改正聽寫結果後，同一修正累積多次會先請你確認，才寫入字典規則。
+- **統一的來源與模型選擇**：雙語字幕、會議字幕、語音輸入三個頁面，使用同一組「聲音來源／語音辨識／翻譯」區塊與欄位順序，並在引擎下方顯示它的實測數字。會議開始收音後，這個區塊會自動收合成一行，需要時可展開。
 - **Menubar 常駐**：關閉設定視窗後 App 會繼續執行。設定自動儲存；進行中的會議需以畫面上的套用操作更新設定。
 
-| 模型／功能 | 適用情境 | 準備方式 |
-| --- | --- | --- |
-| SFSpeechRecognizer | macOS 原生辨識、快速字幕與語音輸入 | 語音辨識權限 |
-| SenseVoice | 本地串流字幕與會議辨識 | App 內下載模型 |
-| Breeze ASR 25 | 台灣中文、中英混說的分段辨識（會議與語音輸入） | App 內下載模型；本版包含執行元件 |
-| Breeze ASR 25 輕量版（GGUF） | 台灣中文語音輸入，新安裝的預設引擎；使用中約 1.4 GB 記憶體，閒置後釋放 | App 內下載模型（約 1 GB） |
-| Qwen3-ASR 0.6B（實驗） | 語音輸入，會使用個人詞庫 | App 內下載模型（約 0.6 GB） |
-| Groq Whisper | 選用線上辨識 | 使用者自行設定 API key 與網路 |
-| Apple 原生翻譯 | 雙語字幕與會議翻譯 | 下載語言包；不需要翻譯 API key |
+| 模型／功能 | 可用於 | 語言 | 適用情境 | 準備方式 |
+| --- | --- | --- | --- | --- |
+| Apple 原生語音（SFSpeechRecognizer） | 字幕（預設）、會議、語音輸入 | 依所選語言（中、英、日、韓） | macOS 原生辨識 | 語音辨識權限 |
+| SenseVoice | 字幕、會議（預設）、語音輸入 | 中、英、日、韓、粵 | 本地辨識；日、韓、粵語請用它 | App 內下載（約 1.0 GB） |
+| TEA-ASR 1.1 | 語音輸入（預設）、會議 | 只支援中文、英文 | 台灣華語與中英混說，原生輸出繁體並使用個人詞庫 | App 內下載（約 1.7 GB） |
+| Breeze（Breeze ASR 25） | 語音輸入 | 中文（可夾英文） | 比 TEA-ASR 省記憶體 | App 內下載（約 1.0 GB） |
+| Groq Whisper（雲端） | 語音輸入 | 多語 | **會把錄音傳到 Groq** | 自行設定 API key 與網路 |
+| Apple 原生翻譯 | 字幕與會議翻譯 | — | 本機翻譯 | 下載語言包；不需要翻譯 API key |
+
+#### 實測數字
+
+| 模型 | 字錯率（整體） | 純中文 | 中英夾雜 | 出字時間 | 記憶體峰值 |
+| --- | --- | --- | --- | --- | --- |
+| TEA-ASR 1.1 | 8.1% | 5.4% | 14.2% | 0.3 秒 | 約 3.0 GB |
+| Breeze | 11.7% | 9.4% | 16.9% | 1.0 秒 | 約 1.5 GB |
+| SenseVoice | 19.8% | 9.4% | 42.6% | 0.1 秒 | 約 1.0 GB |
+| Apple 原生語音、Groq Whisper | 未測 | 未測 | 未測 | 未測 | 未測 |
+
+這些是開發者在單一機器（Apple M2 Pro 16 GB，2026-12-25）量到的結果：114 段真人中文錄音，其中 14 段是開發者本人、100 段取自 Common Voice zh-TW；中英夾雜只有 12 段，樣本小。出字時間是整段錄音送入後，九成句子在這個時間內拿到文字。英文準確度沒有量過。換錄音或換機器結果會不同，不能當成一般性的結論。
 
 Apple 翻譯的 App 語言選項包含英文、繁體中文、日文與韓文。Breeze 的中英自動辨識會逐片段判斷來源語言；輸出速度受語句長度與硬體影響。原本的 Google 免費翻譯端點、實驗性 SpeechAnalyzer 與 Gemini Live 已移除。
 
-新安裝的預設值：語音輸入使用 Breeze 輕量版＋Apple 智慧潤飾，雙語字幕使用 SFSpeechRecognizer＋Apple 翻譯，會議字幕使用 SenseVoice。若 Breeze 與 SenseVoice 都尚未安裝，語音輸入會自動改用 SFSpeechRecognizer。已有的設定不會被改動。
+Breeze ASR 25 的 MLX 版與 Qwen3-ASR 0.6B 已移除。原本選用它們的設定會換成其他引擎並顯示一次說明；已下載的檔案不會自動刪除，可在「語音模型」頁按「清理已停用的模型」（Breeze 的 MLX 檔案放在 Hugging Face 快取，若其他工具也用到，刪除後需重新下載）。會議的「重轉最近一場錄音」使用 TEA-ASR，沒下載時使用 Breeze，只適用中文與英文。
+
+新安裝的預設值：語音輸入使用 TEA-ASR＋Apple 智慧潤飾，雙語字幕使用 SFSpeechRecognizer＋Apple 翻譯，會議字幕使用 SenseVoice。TEA-ASR（約 1.7 GB）不會自動下載，請到「語音模型」頁下載；下載前語音輸入改用 SenseVoice，SenseVoice 也沒有時改用 SFSpeechRecognizer（來源語言為自動偵測時沒有可代用的引擎）。TEA-ASR 只支援中文與英文，日語、韓語請改選其他引擎。已有的設定不會被改動，要換成新預設請在語音輸入頁按「恢復預設」。
 
 Apple 智慧潤飾需要支援 Apple 智慧功能的 macOS 26 以上環境，只負責補標點：「忠實修正」不改任何字，「潤飾整理」只刪除贅詞、重複與說錯後更正的部分；問號由規則補上，關閉潤飾時同樣適用。
+
+模型授權與出處（模型由 App 依你的操作下載，BiCaption 的 repo 與安裝檔不含模型檔）：
+
+| 模型 | 出處與授權 | App 下載的檔案 |
+| --- | --- | --- |
+| TEA-ASR 1.1 | [JacobLinCool/TEA-ASR-1.1](https://huggingface.co/JacobLinCool/TEA-ASR-1.1)（MIT）；底模 [Qwen3-ASR 1.7B](https://huggingface.co/Qwen/Qwen3-ASR-1.7B)（Apache-2.0） | 第三方轉檔 [mukiwu/TEA-ASR-1.1-transcribe-gguf](https://huggingface.co/mukiwu/TEA-ASR-1.1-transcribe-gguf)（Q6_K，版本與 SHA-256 固定） |
+| Breeze ASR 25 | [MediaTek-Research/Breeze-ASR-25](https://huggingface.co/MediaTek-Research/Breeze-ASR-25)（Apache-2.0） | 第三方轉檔 [handy-computer/Breeze-ASR-25-gguf](https://huggingface.co/handy-computer/Breeze-ASR-25-gguf)（Q4_K_M） |
+| SenseVoice | [FunAudioLLM/SenseVoiceSmall](https://huggingface.co/FunAudioLLM/SenseVoiceSmall)（FunASR Model License v1.1） | [sherpa-onnx](https://k2-fsa.github.io/sherpa/onnx/sense-voice/pretrained.html) 轉成 ONNX 的版本 |
+| Silero VAD | [snakers4/silero-vad](https://github.com/snakers4/silero-vad)（MIT） | sherpa-onnx 發佈的 ONNX 檔 |
+| 發言者辨識 CAM++ | [ModelScope 原始模型](https://modelscope.cn/models/iic/speech_campplus_sv_zh_en_16k-common_advanced)（Apache-2.0） | [csukuangfj/speaker-embedding-models](https://huggingface.co/csukuangfj/speaker-embedding-models)（該轉檔頁未標授權；SHA-256 固定） |
 
 部分筆記／潤稿功能需另外設定選用模型或服務。本版不包含選用本地 LLM 潤稿 runtime。
 
@@ -59,7 +84,7 @@ Apple 智慧潤飾需要支援 Apple 智慧功能的 macOS 26 以上環境，只
 
 | 項目 | 離開你的 Mac 的資料 | 對象 |
 | --- | --- | --- |
-| SenseVoice、Breeze、Qwen3-ASR | 無（模型下載完成後在本機辨識） | — |
+| SenseVoice、Breeze、TEA-ASR | 無（模型下載完成後在本機辨識） | — |
 | SFSpeechRecognizer | BiCaption 不強制本機辨識，是否使用 Apple 伺服器由 macOS 依語言與系統決定 | Apple |
 | Apple 原生翻譯、Apple 智慧 | 無（本機執行） | — |
 | Groq Whisper／Groq 文字處理（選用，需自備 API key） | 錄音片段或辨識後的文字 | Groq |
@@ -110,14 +135,28 @@ On macOS 14 and earlier you can also right-click the app in Finder and choose **
 
 - **Bilingual captions**: microphone or system audio, with source text and translation in a floating overlay. Preview is under floating-window appearance.
 - **Meeting captions**: a floating caption window during the meeting (source + translation, or translation only), plus a live view and a searchable log in settings; bilingual transcripts with source labels, copy or export as txt/Markdown/SRT/VTT, optional speaker separation (a ~27 MB model download) that labels different voices inside one source as Remote / Remote 2 … (name each speaker, optionally give the expected head count, and the whole meeting is regrouped when it ends so labels stay consistent), pausing listening without ending the meeting, translation that can be turned on mid-meeting, and meeting insights for the recent stretch or the whole meeting that link back to the transcript.
-- **Dictation**: hold a hotkey to record, release to transcribe, then copy or paste. Punctuation and question marks are added automatically; a personal vocabulary and Apple Intelligence polish are optional, and the output style can be "faithful" (fix recognition errors only) or "polished". Auto-paste checks focus and permissions first and, in paste-only mode, restores your previous clipboard.
+- **Meeting notes**: full notes of the whole meeting with next steps, written with Apple Intelligence (optionally summarising finished parts in the background), offline re-transcription of the last recording, and Apple speech as a real-time meeting engine (less accurate with mixed or fast speech; listening cannot be paused).
+- **Dictation**: hold a hotkey to record, release to transcribe, then copy or paste. Punctuation and question marks are added automatically; a personal vocabulary and Apple Intelligence polish are optional, and the output style can be "faithful" (fix recognition errors only) or "polished". Auto-paste checks focus and permissions first and, in paste-only mode, restores your previous clipboard. Letting go of the key stops listening, even while the model is still loading, and what you already said is recognised. Pressing the dictation hotkey during captions or a meeting ends that session first; if you let go or press X before it has ended, no recording starts. Clicking the animated icon while a take is being recorded or transcribed leaves the overlay up. When dictation is enabled, the selected local model is loaded in the background after launch and when you switch engines (only if already downloaded; idle models of other engines are released), and the overlay says the microphone is already listening while a model loads. The X on the overlay cancels the take at any stage without pasting. If stopping the microphone hangs, the recognition process is restarted automatically and you are told that take was lost.
+- **Dictation extras**: an optional always-ready microphone (off by default; the microphone indicator stays on, audio is held in memory only, and turning it off closes the microphone right away, or when the current dictation ends if it is using it) that keeps about 0.45 s from before the key press, a menu item to copy recent dictations, and learned corrections that are written to your dictionary only after you confirm them.
+- **One source and model block**: captions, meetings and dictation share the same source / recognition / translation fields in the same order, with the chosen engine's measured figures underneath. Once a meeting is running the block folds into one line.
 - **Menu Bar mode**: closing settings keeps the app running in the menu bar. Settings save automatically.
-- **Recognition**: SFSpeechRecognizer, SenseVoice, Breeze ASR 25 (including the lightweight GGUF build, the default dictation engine for new installs), experimental Qwen3-ASR for dictation, and optional Groq Whisper. Local models require an in-app download; Groq requires your own API key.
+- **Recognition**: Apple speech (default for captions), SenseVoice (default for meetings; use it for Japanese, Korean and Cantonese), TEA-ASR 1.1 (default for dictation, also offered for meetings; Chinese and English only), Breeze ASR 25 (dictation; uses less memory than TEA-ASR), and Groq Whisper (dictation; a cloud service that receives your audio, with your own API key). Local models require an in-app download; sources and licences are listed in the Chinese section above.
 - **Translation**: Apple on-device translation, with English, Traditional Chinese, Japanese, and Korean app options. Download language packs first; no translation API key is needed.
 
-Defaults for new installs: dictation uses the Breeze lightweight engine with Apple polish, bilingual captions use SFSpeechRecognizer with Apple translation, and meeting captions use SenseVoice. If neither Breeze nor SenseVoice is installed, dictation falls back to SFSpeechRecognizer. Existing settings are left untouched. Apple polish needs macOS 26+ with Apple Intelligence available and only adds punctuation: faithful mode never changes a word, and polished mode only removes fillers, repeats and retracted self-corrections. Question marks are added by rule, with or without polish.
+Defaults for new installs: dictation uses TEA-ASR with Apple polish, bilingual captions use SFSpeechRecognizer with Apple translation, and meeting captions use SenseVoice. TEA-ASR is not downloaded automatically; until it is, dictation uses SenseVoice, or SFSpeechRecognizer when SenseVoice is missing too. Existing settings are left untouched. Apple polish needs macOS 26+ with Apple Intelligence available and only adds punctuation: faithful mode never changes a word, and polished mode only removes fillers, repeats and retracted self-corrections. Question marks are added by rule, with or without polish.
 
-Breeze supports Chinese/English code-switching through segmented recognition. Output timing depends on segment length and hardware. The free Google translation endpoint, experimental SpeechAnalyzer, and Gemini Live options have been removed. The default package does not include the optional local LLM polishing runtime.
+Breeze and TEA-ASR read only Chinese and English (including mixed speech). Engines you no longer have (Breeze MLX, Qwen3-ASR) are replaced once with a notice, and their files can be removed from the models page. Output timing depends on segment length and hardware. The free Google translation endpoint, experimental SpeechAnalyzer, and Gemini Live options have been removed. The default package does not include the optional local LLM polishing runtime.
+
+### Measured figures
+
+| Model | CER overall | Chinese only | Mixed Chinese/English | Time to text | Peak memory |
+| --- | --- | --- | --- | --- | --- |
+| TEA-ASR 1.1 | 8.1% | 5.4% | 14.2% | 0.3 s | ~3.0 GB |
+| Breeze | 11.7% | 9.4% | 16.9% | 1.0 s | ~1.5 GB |
+| SenseVoice | 19.8% | 9.4% | 42.6% | 0.1 s | ~1.0 GB |
+| Apple speech, Groq Whisper | not measured | | | | |
+
+Measured by the developer on one machine (Apple M2 Pro, 16 GB, 2026-12-25) with 114 recorded clips of Chinese speech: 14 of the developer's own and 100 from Common Voice zh-TW. Only 12 mix in English, so that column is a small sample. Time to text is the time within which 90% of clips returned after the whole clip was handed in. English accuracy was not measured. Other recordings or hardware will give different results; these are not general claims.
 
 ### Where your data goes
 
@@ -125,7 +164,7 @@ Derived from the network calls in the code. BiCaption has no servers of its own,
 
 | Feature | Data that leaves your Mac | Recipient |
 | --- | --- | --- |
-| SenseVoice, Breeze, Qwen3-ASR | None (recognition runs locally once the model is downloaded) | — |
+| SenseVoice, Breeze, TEA-ASR | None (recognition runs locally once the model is downloaded) | — |
 | SFSpeechRecognizer | BiCaption does not force on-device recognition; macOS decides whether Apple servers are used, by language and system | Apple |
 | Apple on-device translation, Apple Intelligence | None (runs locally) | — |
 | Groq Whisper / Groq text processing (optional, your own API key) | Audio clips or recognized text | Groq |
@@ -143,10 +182,12 @@ An ad-hoc signed update may require fresh permissions. If an existing checkmark 
 
 ## Development
 
-Source development requires Node.js 22.12+, Python 3.12 (recommended), and Apple’s command-line developer tools. Install the locked Node dependencies, create a project-local Python virtual environment, and install the requirements from `python/requirements.txt` inside it.
+Source development requires Node.js 22.12+, Python 3.12 (recommended), and Apple’s command-line developer tools. Install the locked Node dependencies, create a project-local Python virtual environment, and install the requirements from `python/requirements.txt` and `python/requirements-sidecar-transcribe-cpp.txt` (needed for Breeze and TEA-ASR) inside it.
 
 ```bash
 npm ci
+python3.12 -m venv .venv
+.venv/bin/pip install -r python/requirements.txt -r python/requirements-sidecar-transcribe-cpp.txt
 npm run build:apple-stt
 npm run build:global-hotkey
 npm run dev
@@ -161,7 +202,13 @@ npm run test:sidecar
 npm run dist
 ```
 
-The default package includes the Breeze runtime. Optional local LLM polishing requires a separate build with `npm run build:sidecar:full`.
+### Diagnostic log
+
+`.debug/dictation-trace.log` (under `~/Library/Application Support/bicaption/` for the installed app, under the project folder in development) is rotated at 10 MB with three older files kept. It records events, timings, error messages, Python tracebacks and helper error output (each line cut at 500 characters), but not what was said, translated or pasted, window titles, or the body of a cloud API's error response. An error message raised by a library is kept as it is. To include the text while debugging, quit BiCaption and reopen it with `open --env BICAPTION_TRACE_CONTENT=1 -a BiCaption` (development: `BICAPTION_TRACE_CONTENT=1 npm run dev`); a normal restart turns it off again. An oversized log left by an earlier version is renamed to `dictation-trace.legacy-<date>.log` and is never deleted automatically.
+
+Chinese output in Traditional Chinese: when the language settings ask for Traditional Chinese, Simplified text is converted with Taiwan variant forms and 臺 is written 台. Characters that are already correct Traditional are no longer rewritten one by one (干擾, 吃, 台 used to become 幹擾, 喫, 臺), but OpenCC's phrase table still rewrites the phrases it matches (公布 → 公佈, 選手表達 → 選手錶達), and Traditional text from SenseVoice or Groq can still have a name character converted (范 → 範). Words your dictionary writes are kept as you wrote them. To go back to the previous conversion (plain OpenCC `s2t`), quit BiCaption and reopen it with `open --env BICAPTION_ZH_CONVERSION=s2t -a BiCaption` (development: `BICAPTION_ZH_CONVERSION=s2t npm run dev`); dictionary entries still match either variant form.
+
+Optional local LLM polishing requires a separate build with `npm run build:sidecar:full`.
 
 ## Public repository boundary
 

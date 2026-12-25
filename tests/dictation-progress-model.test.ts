@@ -41,7 +41,7 @@ test('recognition is expected to take longer for longer speech, so a batch engin
 });
 
 test('engines start from their own measured expectations', () => {
-  const breeze = defaultDurationsForEngine('breeze-asr-25');
+  const breeze = defaultDurationsForEngine('groq-whisper');
   const sense = defaultDurationsForEngine('sensevoice');
   assert.ok(expectedStageMs('transcribing', breeze, 5000) > 5 * expectedStageMs('transcribing', sense, 5000));
 });
@@ -75,7 +75,7 @@ test('observed durations are blended in and clamped so a freak value cannot wrec
 });
 
 test('recognition speed is learned per second of audio, not as a flat time', () => {
-  const start = defaultDurationsForEngine('breeze-asr-25');
+  const start = defaultDurationsForEngine('groq-whisper');
   // 20 s of speech took 6 s: a long recording must not teach a short one that recognition takes 6 s
   const learned = learnStageDuration(start, 'transcribing', 6000, 20_000);
   assert.ok(learned.transcribingPerSecond > 0 && learned.transcribingPerSecond < start.transcribingPerSecond + 300);

@@ -10,7 +10,7 @@ test('a settings file naming an engine with no option anywhere is moved to a sel
     assert.equal(migrateRetiredSttModel(retired, 'en'), 'apple-stt', retired);
     assert.equal(migrateRetiredSttModel(retired, 'auto'), 'sensevoice', retired);
   }
-  for (const kept of ['apple-stt', 'sensevoice', 'breeze-asr-25', 'breeze-gguf', 'qwen3-asr', 'groq-whisper']) {
+  for (const kept of ['apple-stt', 'sensevoice', 'breeze-gguf', 'groq-whisper']) {
     assert.equal(migrateRetiredSttModel(kept, 'en'), kept, kept);
   }
 });
@@ -22,14 +22,14 @@ test('the downloader only knows models that have an option or a setting in the a
   }
   const map = downloader.match(/MODEL_MAP[\s\S]*?\n  \};/)?.[0] ?? '';
   const keys = [...map.matchAll(/^\s+'?([a-z0-9-]+)'?: \{/gm)].map((m) => m[1]).filter((k) => k !== 'dir');
-  assert.deepEqual(keys.sort(), ['breeze-asr-25', 'breeze-gguf', 'qwen3-asr', 'sensevoice', 'speaker', 'vad']);
+  assert.deepEqual(keys.sort(), ['breeze-gguf', 'sensevoice', 'speaker', 'tea-asr', 'vad']);
 });
 
 test('every downloadable model is selectable in at least one feature', () => {
   const app = read('../src/App.tsx');
   const options = app.match(/const ASR_MODEL_OPTIONS = \[([\s\S]*?)\] as const;/)?.[1] ?? '';
   const selectable = new Set([...options.matchAll(/key: '([a-z0-9-]+)'/g)].map((m) => m[1]));
-  for (const key of ['sensevoice', 'breeze-asr-25', 'qwen3-asr', 'breeze-gguf']) {
+  for (const key of ['sensevoice', 'tea-asr', 'breeze-gguf']) {
     assert.ok(selectable.has(key), `${key} has a download but no option`);
   }
 });

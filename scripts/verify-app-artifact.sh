@@ -94,7 +94,7 @@ if [ -x "$SIDECAR" ]; then
   fi
 fi
 
-# ── 8b. transcribe.cpp runtime (Breeze ASR GGUF, Qwen3-ASR) ──
+# ── 8b. transcribe.cpp runtime (Breeze, TEA-ASR) ──
 SIDECAR_DIR="$APP/Contents/Resources/sidecar"
 if [ -f "$SIDECAR_DIR/transcribe-runtime.enabled" ]; then
   pass "transcribe.cpp runtime marker present"
@@ -110,7 +110,7 @@ if [ -f "$SIDECAR_DIR/transcribe-runtime.enabled" ]; then
     fail "Sidecar --transcribe-probe failed: $PROBE_JSON"
   fi
 else
-  info "transcribe.cpp runtime not bundled (Breeze GGUF / Qwen3 unavailable in this build)"
+  info "transcribe.cpp runtime not bundled (Breeze / TEA-ASR unavailable in this build)"
 fi
 
 # ── 9. Global hotkey helper ──

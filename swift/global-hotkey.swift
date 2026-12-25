@@ -83,6 +83,32 @@ func currentPermissionStatus() -> [String: Any] {
     ]
 }
 
+// release-watchdog:begin (compiled on its own by tests/hotkey-release-watchdog.test.ts)
+/// Decides, from periodic reads of the real key state, that a release event never arrived. It only speaks up after
+/// the state has been seen "down" for this hold, so a state that cannot be read never cuts a long recording short.
+struct ReleaseWatchdog {
+    static let interval = 0.1
+    static let releasedReadsNeeded = 3
+    private var sawDown = false
+    private var releasedReads = 0
+
+    /// Returns true once, when the key has stayed up for long enough.
+    mutating func poll(isDown: Bool) -> Bool {
+        if isDown {
+            sawDown = true
+            releasedReads = 0
+            return false
+        }
+        guard sawDown else { return false }
+        releasedReads += 1
+        guard releasedReads >= Self.releasedReadsNeeded else { return false }
+        sawDown = false
+        releasedReads = 0
+        return true
+    }
+}
+// release-watchdog:end
+
 final class GlobalHotkeyListener {
     private let keyCode: Int64
     private let requiredFlags: CGEventFlags
@@ -90,6 +116,9 @@ final class GlobalHotkeyListener {
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
     private var modifierOnlyPressed = false
+    private var keyPressed = false
+    private var watchdog = ReleaseWatchdog()
+    private var watchdogTimer: Timer?
 
     init(keyCode: Int, requiredFlags: CGEventFlags) {
         self.keyCode = Int64(keyCode)
@@ -129,11 +158,38 @@ final class GlobalHotkeyListener {
         runLoopSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
         CFRunLoopAddSource(CFRunLoopGetCurrent(), runLoopSource, .commonModes)
         CGEvent.tapEnable(tap: tap, enable: true)
+        // macOS drops events while a tap is disabled (a busy or swapping machine), and a dropped release would
+        // otherwise leave the recording running.
+        watchdogTimer = Timer.scheduledTimer(withTimeInterval: ReleaseWatchdog.interval, repeats: true) { [weak self] _ in
+            self?.checkForLostRelease()
+        }
         emitJSON([
             "type": "listener_ready",
             "keyCode": keyCode,
         ])
         RunLoop.current.run()
+    }
+
+    private func isPhysicallyDown() -> Bool {
+        let states: [CGEventSourceStateID] = [.combinedSessionState, .hidSystemState]
+        return states.contains { state in
+            if isModifierOnlyBinding {
+                let mask: CGEventFlags = keyCode == 63 ? .maskSecondaryFn : .maskControl
+                return CGEventSource.flagsState(state).contains(mask)
+            }
+            return CGEventSource.keyState(state, key: CGKeyCode(keyCode))
+        }
+    }
+
+    private func checkForLostRelease() {
+        guard modifierOnlyPressed || keyPressed else {
+            watchdog = ReleaseWatchdog()
+            return
+        }
+        guard watchdog.poll(isDown: isPhysicallyDown()) else { return }
+        modifierOnlyPressed = false
+        keyPressed = false
+        emitJSON(["type": "hotkey_up", "keyCode": keyCode, "recovered": true])
     }
 
     private func handle(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
@@ -153,9 +209,11 @@ final class GlobalHotkeyListener {
         }
         let eventKeyCode = event.getIntegerValueField(.keyboardEventKeycode)
         let eventFlags = event.flags.intersection(relevantModifierFlags)
-        guard eventKeyCode == keyCode, eventFlags == requiredFlags else {
+        // The modifiers are often let go before the key itself, so a release is matched on the key alone.
+        guard eventKeyCode == keyCode, type == .keyDown ? eventFlags == requiredFlags : keyPressed else {
             return Unmanaged.passUnretained(event)
         }
+        keyPressed = type == .keyDown
 
         emitJSON([
             "type": type == .keyDown ? "hotkey_down" : "hotkey_up",

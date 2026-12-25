@@ -28,25 +28,6 @@ strip_ansi() {
   perl -pe 's/\e\[[0-9;?]*[ -\/]*[@-~]//g; s/\e\].*?\a//g; s/\r//g;'
 }
 
-gemini_settings_path() {
-  printf '%s/.gemini/settings.json' "${HOME}"
-}
-
-gemini_oauth_creds_path() {
-  printf '%s/.gemini/oauth_creds.json' "${HOME}"
-}
-
-has_gemini_oauth_login() {
-  local settings_path
-  settings_path="$(gemini_settings_path)"
-  [[ -f "$settings_path" ]] || return 1
-  rg -q '"selectedType"[[:space:]]*:[[:space:]]*"oauth-personal"' "$settings_path"
-}
-
-has_gemini_oauth_creds() {
-  [[ -f "$(gemini_oauth_creds_path)" ]]
-}
-
 status_codex() {
   if ! command -v codex >/dev/null 2>&1; then
     echo "missing|Codex CLI not installed"
@@ -86,28 +67,19 @@ status_claude() {
   echo "unknown|$(trim "$output")"
 }
 
+# "gemini" names the reviewer; the transport is the Antigravity CLI (agy).
 status_gemini() {
-  if ! command -v gemini >/dev/null 2>&1; then
-    echo "missing|Gemini CLI not installed"
+  if ! command -v agy >/dev/null 2>&1; then
+    echo "missing|Antigravity CLI (agy) not installed"
     return
   fi
 
-  if [[ -n "${GEMINI_API_KEY:-}" ]]; then
-    echo "ready|GEMINI_API_KEY is set"
+  local output
+  if output="$(agy models </dev/null 2>&1)"; then
+    echo "ready|agy can list models"
     return
   fi
-
-  if has_gemini_oauth_login && has_gemini_oauth_creds; then
-    echo "ready|OAuth cached at ~/.gemini; use GOOGLE_GENAI_USE_GCA=true for headless runs"
-    return
-  fi
-
-  if has_gemini_oauth_login; then
-    echo "auth|Gemini settings exist but oauth_creds.json is missing"
-    return
-  fi
-
-  echo "auth|Gemini CLI needs interactive Google sign-in"
+  echo "auth|agy cannot list models: $(trim "$(printf '%s' "$output" | tail -n 1)")"
 }
 
 get_status() {
@@ -121,52 +93,13 @@ get_status() {
   esac
 }
 
-gemini_primary_model() {
-  printf '%s' "${GEMINI_HEADLESS_MODEL:-gemini-3-pro-preview}"
-}
-
-gemini_fallback_model() {
-  printf '%s' "${GEMINI_HEADLESS_FALLBACK_MODEL:-gemini-2.5-flash}"
-}
-
-gemini_should_retry_with_fallback() {
-  local stderr_path="$1"
-  rg -q 'MODEL_CAPACITY_EXHAUSTED|RESOURCE_EXHAUSTED|429|rateLimitExceeded|No capacity available' "$stderr_path"
-}
-
 run_gemini_headless() {
   local prompt="$1"
-  local primary_model fallback_model stdout_path stderr_path exit_code
-
-  primary_model="$(gemini_primary_model)"
-  fallback_model="$(gemini_fallback_model)"
-  stdout_path="$(mktemp)"
-  stderr_path="$(mktemp)"
-
-  if GOOGLE_GENAI_USE_GCA=true gemini -m "$primary_model" -p "$prompt" >"$stdout_path" 2>"$stderr_path"; then
-    cat "$stderr_path" >&2
-    cat "$stdout_path"
-    rm -f "$stdout_path" "$stderr_path"
-    return 0
+  local args=(--mode plan --sandbox --print-timeout "${GEMINI_HEADLESS_TIMEOUT:-300s}")
+  if [[ -n "${GEMINI_HEADLESS_MODEL:-}" ]]; then
+    args+=(--model "$GEMINI_HEADLESS_MODEL")
   fi
-
-  exit_code=$?
-  cat "$stderr_path" >&2
-
-  if [[ -n "$fallback_model" && "$fallback_model" != "$primary_model" ]] && gemini_should_retry_with_fallback "$stderr_path"; then
-    echo "[gemini] primary model '$primary_model' unavailable, retrying with '$fallback_model'" >&2
-    if GOOGLE_GENAI_USE_GCA=true gemini -m "$fallback_model" -p "$prompt" >"$stdout_path" 2>"$stderr_path"; then
-      cat "$stderr_path" >&2
-      cat "$stdout_path"
-      rm -f "$stdout_path" "$stderr_path"
-      return 0
-    fi
-    exit_code=$?
-    cat "$stderr_path" >&2
-  fi
-
-  rm -f "$stdout_path" "$stderr_path"
-  return "$exit_code"
+  agy "${args[@]}" --print "$prompt" </dev/null
 }
 
 run_claude_headless() {
