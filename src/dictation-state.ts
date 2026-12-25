@@ -21,6 +21,8 @@ export interface DictationViewState {
   lastError: string | null;
   /** When the hotkey went down; lets the overlay admit that a slow microphone is not recording yet. */
   startedAtMs: number | null;
+  /** The microphone is open and recording while the recogniser is still loading. */
+  modelLoading: boolean;
 }
 
 export const initialDictationViewState: DictationViewState = {
@@ -43,6 +45,7 @@ export const initialDictationViewState: DictationViewState = {
   outputDetail: null,
   lastError: null,
   startedAtMs: null,
+  modelLoading: false,
 };
 
 export function reduceDictationEvent(state: DictationViewState, event: SidecarEvent): DictationViewState {
@@ -75,6 +78,7 @@ export function reduceDictationEvent(state: DictationViewState, event: SidecarEv
           outputStatus: null,
           outputDetail: null,
           lastError: null,
+          modelLoading: false,
         };
       }
       if (state.activeSessionId && event.sessionId !== state.activeSessionId) {
@@ -84,6 +88,7 @@ export function reduceDictationEvent(state: DictationViewState, event: SidecarEv
         ...state,
         sessionState: event.state,
         detail: event.detail ?? state.detail,
+        modelLoading: state.modelLoading && event.state !== 'streaming',
         lastError: event.state === 'error' ? event.detail ?? 'Unknown error' : state.lastError,
       };
     case 'dictation_state':
@@ -95,6 +100,7 @@ export function reduceDictationEvent(state: DictationViewState, event: SidecarEv
         activeSessionId: state.activeSessionId ?? event.sessionId,
         dictationState: event.state,
         detail: event.detail ?? state.detail,
+        modelLoading: event.state === 'recording' && event.detail === 'model_loading',
       };
     case 'dictation_final':
       if (state.activeSessionId && event.sessionId !== state.activeSessionId) {
@@ -166,6 +172,8 @@ export interface DictationProgress {
   detail: string | null;
   /** True while the user can still discard (✕) or end (✓) the recording by hand. */
   cancellable: boolean;
+  /** True for a finished warning or error: the user can close the overlay instead of waiting for it to time out. */
+  dismissible?: boolean;
   steps: { key: DictationStageKey; label: string; status: DictationStepStatus }[];
 }
 
@@ -217,7 +225,7 @@ export function getDictationProgress(
   const stepIndex = (key: DictationStageKey) => (polishEnabled ? ['listening', 'transcribing', 'polishing', 'outputting'] : ['listening', 'transcribing', 'outputting']).indexOf(key);
 
   if (state.lastError || state.dictationState === 'error') {
-    return { tone: 'error', stage: 'error', title: '語音輸入中斷', detail: state.lastError, steps: [], cancellable: false };
+    return { tone: 'error', stage: 'error', title: '語音輸入中斷', detail: state.lastError, steps: [], cancellable: false, dismissible: true };
   }
   const preparing = state.dictationState === 'preparing'
     || (state.activeSessionId && ['connecting', 'streaming'].includes(state.sessionState) && state.dictationState === 'idle');
@@ -237,9 +245,10 @@ export function getDictationProgress(
     };
   }
   if (state.dictationState === 'recording' || state.dictationState === 'capturing'
-    || (state.activeSessionId && state.sessionState === 'connecting' && state.dictationState !== 'stopped')) {
+    || (state.activeSessionId && state.sessionState === 'connecting' && !['stopped', 'processing'].includes(state.dictationState))) {
     return {
-      tone: 'live', stage: 'listening', title: '收音中', detail: '放開快捷鍵後開始辨識',
+      tone: 'live', stage: 'listening', title: '收音中',
+      detail: state.modelLoading ? '已在收音，可以先說' : '放開快捷鍵後開始辨識',
       cancellable: true,
       steps: buildSteps(polishEnabled, stepIndex('listening')),
     };
@@ -259,7 +268,7 @@ export function getDictationProgress(
   }
   if (state.dictationState === 'done') {
     if (!state.finalText.trim()) {
-      return { tone: 'warning', stage: 'finished', title: '沒有聽到內容', detail: '請靠近麥克風再試一次', steps: [], cancellable: false };
+      return { tone: 'warning', stage: 'finished', title: '沒有聽到內容', detail: '請靠近麥克風再試一次', steps: [], cancellable: false, dismissible: true };
     }
     const polishSkipped = polishEnabled && state.fallbackReason !== null;
     const skippedNote = polishSkipped ? '潤飾已略過，使用原文' : null;
@@ -273,7 +282,7 @@ export function getDictationProgress(
     if (state.outputStatus === 'fallback') {
       return {
         tone: 'warning', stage: 'finished', title: '已複製，未貼上',
-        detail: describePasteFallback(state.outputDetail), cancellable: false, steps,
+        detail: describePasteFallback(state.outputDetail), cancellable: false, dismissible: true, steps,
       };
     }
     return {

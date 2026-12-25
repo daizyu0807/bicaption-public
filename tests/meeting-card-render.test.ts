@@ -16,7 +16,7 @@ function render(overrides: Record<string, unknown> = {}) {
     settings: { meetingMicrophoneLabel: 'Dave', meetingSystemLabel: '遠端', meetingSpeakerLabelsEnabled: true },
     entries,
     turns: buildMeetingTurns(entries),
-    partial: null,
+    partials: [],
     translationOn: true,
     sessionState: 'streaming',
     isStreaming: true,

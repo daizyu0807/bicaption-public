@@ -1,3 +1,4 @@
+import os
 import types
 import unittest
 from unittest.mock import patch
@@ -58,6 +59,16 @@ class MeetingDictionaryTests(unittest.TestCase):
         app = make_app("預算 <= 日算\n簽核 <= 籤和")
         corrected = app._correct_meeting_chunk(chunk("这笔日算需要籤和"))
         self.assertEqual(corrected.source_text, "這筆預算需要簽核")
+
+    def test_dictionary_terms_reach_the_trace_only_in_content_mode(self):
+        for flag, expected in (("", False), ("1", True)):
+            lines = []
+            with patch.dict(os.environ, {"BICAPTION_TRACE_CONTENT": flag}), \
+                    patch.object(sidecar, "trace_debug", side_effect=lines.append):
+                make_app("預算 <= 日算")._correct_meeting_chunk(chunk("日算"))
+            joined = "\n".join(lines)
+            self.assertIn("meeting dictionary corrections=", joined)
+            self.assertEqual("預算" in joined or "日算" in joined, expected)
 
     def test_no_dictionary_or_no_match_leaves_the_same_chunk_object(self):
         original = chunk("这笔日算")

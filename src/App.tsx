@@ -2,6 +2,15 @@ import { shouldRenderSubtitleOverlay, getSubtitlePreview, type OverlayMode } fro
 import { createSettingsSaveQueue, type SettingsSaveQueue, type SettingsSaveStatus } from './settings-save-queue.js';
 import { buildDictationVocabularyFields, buildMeetingDictionaryField } from '../electron/dictation-session-fields.js';
 import { SetupPanel } from './SetupPanel.js';
+import { isMeetingSetupCollapsed, isMeetingSetupCollapsible, type MeetingSetupChoice } from './meeting-setup-collapse.js';
+import { Switch } from './Switch.js';
+import { getEngineStatus, isEngineUsable, SessionSetup } from './SessionSetup.js';
+import { DefaultTags, EngineFacts, ModelComparison } from './ModelFacts.js';
+import { RetiredModelsCard, runRetiredCleanup } from './RetiredModelsCard.js';
+import { ENGINE_METRICS, engineMetrics, formatDownload, summarizeEngine } from './model-metrics.js';
+import { fallbackEngine } from './engine-fallback.js';
+import { PRUNED_ENGINES } from '../electron/pruned-engines.js';
+import { DEFAULT_ENGINES, type EngineFeature } from '../electron/default-engines.js';
 import { DictationCorrectionCard } from './DictationCorrectionCard.js';
 import { startTransition, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
@@ -10,6 +19,8 @@ import type {
   DictationHotkeyBinding,
   DictationOutputAction,
   MeetingCopilotInsightsResult,
+  MeetingFullNotesResult,
+  MeetingRetranscribeResult,
   MeetingSpeakerKind,
   ModelDownloadProgress,
   ModelStatus,
@@ -21,7 +32,7 @@ import { defaultDurationsForEngine, learnStageDuration, progressFraction, stageI
 import { getDictationProgress, initialDictationViewState, reduceDictationEvent, reduceDictationOutputStatus, reduceDictationStarting } from './dictation-state.js';
 import { pickPreferredInputDevice, resolveDictationDeviceId, SYSTEM_DEFAULT_DEVICE_ID } from './device-preferences.js';
 import { getDictationHotkeyLabel, isModifierOnlyHotkey, validateDictationHotkey } from './dictation-hotkey.js';
-import { initialMeetingViewState, reduceMeetingEvent } from './meeting-state.js';
+import { currentPartials, initialMeetingViewState, reduceMeetingEvent } from './meeting-state.js';
 import { buildMeetingTurns, turnLines } from './meeting-turns.js';
 import { buildMeetingOverlayRows } from './meeting-overlay.js';
 import { formatMeetingTimestamp, getMeetingSpeakerLabel } from './meeting-format.js';
@@ -34,7 +45,6 @@ import {
   isTranslationEnabled,
   resolveSttModelForSourceLang,
   resolveTargetLangForSourceLang,
-  sttModelSupportsAutoDetect,
 } from './session-settings-logic.js';
 
 const GROQ_MODEL_OPTIONS = [
@@ -142,14 +152,14 @@ export function OverlayView({
   const overlayStyle = applySettingsOverlayStyle(settings);
   const isMeetingOverlay = overlayMode === 'meeting';
   const meetingRows = useMemo(() => (isMeetingOverlay
-    ? buildMeetingOverlayRows(meetingViewState.entries, meetingViewState.partial, {
+    ? buildMeetingOverlayRows(meetingViewState.entries, currentPartials(meetingViewState), {
       content: settings.meetingOverlayContent,
       translationEnabled: isMeetingTranslationEnabled(settings),
       speakerLabelFor: (record) => (settings.meetingSpeakerLabelsEnabled
         ? getMeetingSpeakerLabel(settings, record.speakerKind, record.source, record.speakerLabel, record.speakerId)
         : ''),
     })
-    : []), [isMeetingOverlay, meetingViewState.entries, meetingViewState.partial, settings]);
+    : []), [isMeetingOverlay, meetingViewState.entries, meetingViewState.partial, meetingViewState.partials, settings]);
   const hasVisibleCaptions = isMeetingOverlay
     ? meetingRows.length > 0
     : viewState.captions.length > 0 || Boolean(viewState.partial);
@@ -368,6 +378,22 @@ export function OverlayView({
                 onClick={() => { void window.app.confirmDictation(); }}
               >
                 ✓
+              </button>
+            </div>
+          ) : dictationProgress ? (
+            <div className="dictation-float-actions">
+              <button
+                type="button"
+                className="dictation-float-action dictation-float-action-cancel"
+                aria-label={dictationProgress.tone === 'processing' ? '取消這次語音輸入' : '關閉這則提示'}
+                title={dictationProgress.tone === 'processing' ? '取消' : '關閉'}
+                onClick={() => {
+                  // While the text is still on its way, closing also means: do not deliver it.
+                  if (dictationProgress.tone === 'processing' || dictationProgress.tone === 'error') void window.app.cancelDictation();
+                  else void window.app.dismissDictation();
+                }}
+              >
+                ✕
               </button>
             </div>
           ) : null}
@@ -658,7 +684,7 @@ function buildSessionConfig(settings: AppSettings, mode: SessionMode = 'subtitle
 function getDownloadLabel(progress: ModelDownloadProgress | null): string {
   if (!progress) return '下載模型';
   if (progress.stage === 'extracting') return '解壓縮中…';
-  const stageNames: Record<string, string> = { sensevoice: 'SenseVoice', 'apple-stt': 'SFSpeechRecognizer', vad: 'VAD', speaker: '發言者辨識' };
+  const stageNames: Record<string, string> = { sensevoice: 'SenseVoice', 'apple-stt': 'Apple 原生語音', vad: 'VAD', speaker: '發言者辨識' };
   const name = stageNames[progress.stage] ?? progress.stage;
   if (progress.totalMB > 0) {
     return `下載 ${name}… ${progress.downloadedMB}/${progress.totalMB} MB (${progress.percent}%)`;
@@ -701,38 +727,27 @@ function getDictationPermissionSummary(
 const MODEL_LIBRARY = [
   {
     key: 'sensevoice',
-    label: 'SenseVoice',
-    sizeLabel: '~0.9 GB',
+    label: ENGINE_METRICS.sensevoice.name,
     format: 'ONNX (int8)',
-    description: '多語辨識主力模型，適合繁體中文、英文與混語場景。',
+    description: '本地多語辨識（中、英、日、韓、粵）；三個功能都可使用。',
   },
   {
     key: 'groq-whisper',
-    label: 'Groq Whisper',
-    sizeLabel: 'Cloud',
+    label: ENGINE_METRICS['groq-whisper'].name,
     format: 'Groq API',
-    description: '線上高品質 STT，適合英文專名與混語 dictation 場景。',
-  },
-  {
-    key: 'breeze-asr-25',
-    label: 'Breeze ASR 25 精準辨識',
-    sizeLabel: '~3.1 GB',
-    format: 'MLX / batch',
-    description: '台灣中文與中英混說的本地精準辨識；聽寫放鍵或會議偵測到停頓後才產生完整文字。',
-  },
-  {
-    key: 'qwen3-asr',
-    label: 'Qwen3-ASR 0.6B',
-    sizeLabel: '~0.6 GB',
-    format: 'GGUF (Q4) / transcribe.cpp',
-    description: '實驗：準確度最高的本地聽寫引擎，會吃個人詞庫；使用中約佔 1 GB 記憶體，閒置 3 分鐘後釋放。僅聽寫可用。',
+    description: '線上辨識，需要 Groq API Key；僅語音輸入。',
   },
   {
     key: 'breeze-gguf',
-    label: 'Breeze ASR 25 輕量版',
-    sizeLabel: '~1.0 GB',
+    label: ENGINE_METRICS['breeze-gguf'].name,
     format: 'GGUF (Q4) / transcribe.cpp',
-    description: '台灣中文與中英混說調校的本地聽寫引擎，測試中最準；記憶體約 1.4 GB，閒置 3 分鐘後釋放；放開後約 1 秒出字，輸出無標點。僅聽寫可用。',
+    description: '台灣中文與中英混說調校的本地聽寫引擎；輸出無標點，閒置 3 分鐘後釋放記憶體。',
+  },
+  {
+    key: 'tea-asr',
+    label: ENGINE_METRICS['tea-asr'].name,
+    format: 'GGUF (Q6) / transcribe.cpp',
+    description: '台灣華語與中英混說的本地辨識，原生輸出繁體並吃個人詞庫；閒置 3 分鐘後釋放記憶體。僅辨識中文與英文，不支援日語、韓語。',
   },
   {
     key: 'speaker',
@@ -750,17 +765,19 @@ const MODEL_LIBRARY = [
   },
 ] as const;
 
+// Names come from the metrics catalogue, so a model is called the same in the menus, the table and its card.
 const ASR_MODEL_OPTIONS = [
-  { key: 'groq-whisper', label: 'Groq Whisper', note: '線上高準確 / 需網路' },
-  { key: 'breeze-asr-25', label: 'Breeze ASR 25 精準辨識', note: '本地分段 / 台灣中文與混語' },
-  { key: 'breeze-gguf', label: 'Breeze 台灣中文輕量版（實驗）', note: '本地 / 約 1.4 GB 記憶體 / 台灣中文' },
-  { key: 'qwen3-asr', label: 'Qwen3-ASR 高準確度（實驗）', note: '本地 / 約 1 GB 記憶體 / 吃個人詞庫' },
-  { key: 'apple-stt', label: 'SFSpeechRecognizer', note: '本地快速' },
-  { key: 'sensevoice', label: 'SenseVoice', note: '本地多語' },
+  { key: 'groq-whisper' },
+  { key: 'tea-asr' },
+  { key: 'breeze-gguf' },
+  { key: 'apple-stt' },
+  { key: 'sensevoice' },
 ] as const;
 
+// Apple speech streams words as they are said (the saved lines are still its own), so it is offered for meetings as the
+// real-time option; it needs a chosen source language, which the option list already enforces.
 const MEETING_ASR_MODEL_OPTIONS = ASR_MODEL_OPTIONS.filter((option) =>
-  option.key === 'breeze-asr-25' || option.key === 'sensevoice');
+  option.key === 'tea-asr' || option.key === 'sensevoice' || option.key === 'apple-stt');
 
 const SUBTITLE_ASR_MODEL_OPTIONS = ASR_MODEL_OPTIONS.filter((option) =>
   option.key === 'apple-stt' || option.key === 'sensevoice');
@@ -773,7 +790,8 @@ type AppGlyphName =
   | 'cloud'
   | 'waveform'
   | 'mic'
-  | 'dual';
+  | 'dual'
+  | 'shield';
 
 function AppGlyph({ name, size = 16 }: { name: AppGlyphName; size?: number }) {
   const common = {
@@ -810,6 +828,13 @@ function AppGlyph({ name, size = 16 }: { name: AppGlyphName; size?: number }) {
           <path d="M12 16v3.6M9 19.6h6" {...common} />
         </svg>
       );
+    case 'shield':
+      return (
+        <svg viewBox="0 0 24 24" width={size} height={size} aria-hidden="true">
+          <path d="M12 3.8l6.6 2.4v5.1c0 4-2.7 7.3-6.6 8.9-3.9-1.6-6.6-4.9-6.6-8.9V6.2z" {...common} />
+          <path d="M9.2 11.8l2 2 3.6-3.8" {...common} />
+        </svg>
+      );
     case 'models':
       return (
         <svg viewBox="0 0 24 24" width={size} height={size} aria-hidden="true">
@@ -841,7 +866,7 @@ function AppGlyph({ name, size = 16 }: { name: AppGlyphName; size?: number }) {
 }
 
 const SETTINGS_TAB_META = {
-  permissions: { title: '系統權限', english: 'Permissions', icon: 'models', description: '一次完成 BiCaption 所需授權。' },
+  permissions: { title: '系統權限', english: 'Permissions', icon: 'shield', description: '一次完成 BiCaption 所需授權。' },
   subtitle: {
     title: '雙語字幕',
     english: 'Bilingual',
@@ -899,8 +924,10 @@ function getSessionStatusTone(state: string) {
 function getTopStatusLabel(
   tab: 'subtitle' | 'meeting' | 'dictation' | 'models' | 'permissions',
   options: {
-    modelsReady: boolean;
-    meetingModelsReady: boolean;
+    /** Whether the engine chosen on the current captioning page can run. */
+    engineReady: boolean;
+    /** The chosen model is missing but another engine takes over, so the page still works. */
+    standInReady?: boolean;
     readyModelCount: number;
     totalModelCount: number;
     isDictationAutosaving: boolean;
@@ -911,37 +938,26 @@ function getTopStatusLabel(
   switch (tab) {
     case 'permissions': return '權限管理';
     case 'subtitle':
-      return options.modelsReady ? '所有模型就緒' : '需要下載模型';
     case 'meeting':
-      return options.meetingModelsReady ? '會議模型就緒' : '會議模型未齊';
     case 'dictation':
       if (options.dictationBlocked === 'hotkey') return '快捷鍵未授權';
       if (options.dictationBlocked === 'paste') return '自動貼上未授權';
-      return options.isDictationAutosaving ? '設定儲存中' : '語音輸入已待命';
+      if (!options.engineReady) return options.standInReady ? '可用（備用模型）' : '需要下載模型';
+      return options.isDictationAutosaving && tab === 'dictation' ? '設定儲存中' : '模型就緒';
     case 'models':
       return `${options.readyModelCount}/${options.totalModelCount} 模型就緒`;
   }
 }
 
 function getAsrOptionsForMode(mode: SessionMode) {
-  return ASR_MODEL_OPTIONS.map((option) => {
-    const disabled = isAsrModelUnavailableInMode(option.key, mode);
-    const note = disabled
-      ? `${option.note} / 目前此情境不可用`
-      : option.note;
-    return {
-      ...option,
-      disabled,
-      note,
-    };
-  });
+  return ASR_MODEL_OPTIONS.map((option) => ({ ...option, disabled: isAsrModelUnavailableInMode(option.key, mode) }));
 }
 
 function isAsrModelUnavailableInMode(modelKey: string, mode: SessionMode) {
-  if (modelKey === 'breeze-asr-25') {
+  if (modelKey === 'tea-asr') {
     return mode === 'subtitle';
   }
-  return (modelKey === 'whisper-mlx' || modelKey === 'groq-whisper' || modelKey === 'qwen3-asr' || modelKey === 'breeze-gguf') && mode !== 'dictation';
+  return (modelKey === 'whisper-mlx' || modelKey === 'groq-whisper' || modelKey === 'breeze-gguf') && mode !== 'dictation';
 }
 
 function isModelReady(status: ModelStatus | null, key: (typeof MODEL_LIBRARY)[number]['key']) {
@@ -950,12 +966,10 @@ function isModelReady(status: ModelStatus | null, key: (typeof MODEL_LIBRARY)[nu
       return true;
     case 'sensevoice':
       return status?.sensevoice ?? false;
-    case 'breeze-asr-25':
-      return status?.breezeAsr ?? false;
-    case 'qwen3-asr':
-      return status?.qwen3Asr ?? false;
     case 'breeze-gguf':
       return status?.breezeGguf ?? false;
+    case 'tea-asr':
+      return status?.teaAsr ?? false;
     case 'vad':
       return status?.vad ?? false;
     case 'speaker':
@@ -979,9 +993,8 @@ function getDictationOutputActionLabel(action: DictationOutputAction) {
 function isSessionModelReady(status: ModelStatus | null, modelKey: string) {
   const modelReadyMap: Record<string, boolean> = {
     'groq-whisper': true,
-    'breeze-asr-25': status?.breezeAsr ?? false,
-    'qwen3-asr': status?.qwen3Asr ?? false,
     'breeze-gguf': status?.breezeGguf ?? false,
+    'tea-asr': status?.teaAsr ?? false,
     sensevoice: status?.sensevoice ?? false,
     'apple-stt': true,
   };
@@ -1112,6 +1125,7 @@ function SettingsView({
   const [permissionTargetPaths, setPermissionTargetPaths] = useState<Awaited<ReturnType<typeof window.app.getPermissionTargets>> | null>(null);
   const [meetingActionError, setMeetingActionError] = useState<string | null>(null);
   const [meetingActionPending, setMeetingActionPending] = useState(false);
+  const [meetingSetupChoice, setMeetingSetupChoice] = useState<MeetingSetupChoice | null>(null);
   const [meetingApplyNotice, setMeetingApplyNotice] = useState<string | null>(null);
   const [subtitleActionError, setSubtitleActionError] = useState<string | null>(null);
   const [dictationPermissionReadyToRestart, setDictationPermissionReadyToRestart] = useState(false);
@@ -1119,6 +1133,13 @@ function SettingsView({
   const [meetingCopilotInsights, setMeetingCopilotInsights] = useState<MeetingCopilotInsightsResult | null>(null);
   const [meetingCopilotError, setMeetingCopilotError] = useState<string | null>(null);
   const [isMeetingCopilotLoading, setIsMeetingCopilotLoading] = useState(false);
+  const [meetingFullNotes, setMeetingFullNotes] = useState<MeetingFullNotesResult | null>(null);
+  const [meetingFullNotesError, setMeetingFullNotesError] = useState<string | null>(null);
+  const [isMeetingFullNotesLoading, setIsMeetingFullNotesLoading] = useState(false);
+  const meetingFullNotesRequestId = useRef(0);
+  const [retranscribeProgress, setRetranscribeProgress] = useState<number | null>(null);
+  const [retranscribeResult, setRetranscribeResult] = useState<MeetingRetranscribeResult | null>(null);
+  const [retranscribeError, setRetranscribeError] = useState<string | null>(null);
   const [meetingJumpRequest, setMeetingJumpRequest] = useState<{ query: string; nonce: number } | null>(null);
   // Only the newest insights request may write to the UI; a stale one finishing late would show the wrong meeting.
   const meetingInsightsRequestId = useRef(0);
@@ -1161,66 +1182,321 @@ function SettingsView({
   const meetingModelsReady = !isAsrModelUnavailableInMode(draft.meetingSttModel, 'meeting')
     && isSessionModelReady(localModelStatus, draft.meetingSttModel);
   const isDownloading = downloadProgress !== null;
+  const retranscribeNeedsModel = Boolean(localModelStatus) && !localModelStatus?.teaAsr && !localModelStatus?.breezeGguf;
+  const [confirmingCleanup, setConfirmingCleanup] = useState(false);
+  const [cleanupError, setCleanupError] = useState<string | null>(null);
+  const retiredModels = localModelStatus?.retired ?? [];
+  const engineStatusOf = (modelKey: string) => getEngineStatus(modelKey, localModelStatus, downloadProgress, downloadError);
+  const dictationModelsReady = isEngineUsable(engineStatusOf(draft.dictationSttModel));
+  function standInFor(feature: EngineFeature, selected: string, sourceLang: string) {
+    if (!['missing', 'failed', 'unavailable', 'downloading'].includes(engineStatusOf(selected).state)) return null;
+    return fallbackEngine(selected, feature, { sensevoice: Boolean(localModelStatus?.sensevoice) }, sourceLang);
+  }
   const subtitleModelEntries = MODEL_LIBRARY.map((entry) => ({
     ...entry,
     ready: isModelReady(localModelStatus, entry.key),
-    runtimeAvailable: (entry.key !== 'breeze-asr-25' || Boolean(localModelStatus?.breezeAsrRuntime))
-      && (entry.key !== 'qwen3-asr' || Boolean(localModelStatus?.qwen3AsrRuntime))
-      && (entry.key !== 'breeze-gguf' || Boolean(localModelStatus?.breezeGgufRuntime)),
+    runtimeAvailable: (entry.key !== 'breeze-gguf' || Boolean(localModelStatus?.breezeGgufRuntime))
+      && (entry.key !== 'tea-asr' || Boolean(localModelStatus?.teaAsrRuntime)),
   }));
-  const subtitleAsrOptions = SUBTITLE_ASR_MODEL_OPTIONS.map((option) => {
-    const disabled = draft.sourceLang === 'auto' && !sttModelSupportsAutoDetect(option.key);
-    return {
-      ...option,
-      disabled,
-      note: disabled ? `${option.note} / 不支援自動偵測` : option.note,
-    };
-  });
+  const subtitleAsrOptions = SUBTITLE_ASR_MODEL_OPTIONS.map((option) => ({ ...option, disabled: false }));
   const dictationAsrOptions = getAsrOptionsForMode('dictation').map((option) => {
     const disabled = option.disabled
-      || (option.key === 'breeze-asr-25' && !localModelStatus?.breezeAsr)
-      || (option.key === 'qwen3-asr' && !localModelStatus?.qwen3Asr)
-      || (option.key === 'breeze-gguf' && !localModelStatus?.breezeGguf);
-    return {
-      ...option,
-      disabled,
-      note: disabled && option.key === 'breeze-asr-25'
-        ? '需先下載模型，且 App 必須含 Breeze runtime'
-        : disabled && (option.key === 'qwen3-asr' || option.key === 'breeze-gguf')
-          ? '需先在「模型」頁下載（僅開發版）'
-          : option.note,
-    };
+      || (option.key === 'breeze-gguf' && !localModelStatus?.breezeGguf)
+      || (option.key === 'tea-asr' && !localModelStatus?.teaAsr);
+    return { ...option, disabled };
   });
   const meetingAsrOptions = MEETING_ASR_MODEL_OPTIONS.map((option) => {
-    const needsBreezeModel = option.key === 'breeze-asr-25' && !localModelStatus?.breezeAsr;
-    const disabled = needsBreezeModel
-      || (draft.meetingSourceLang === 'auto' && !sttModelSupportsAutoDetect(option.key));
-    return {
-      ...option,
-      disabled,
-      note: needsBreezeModel
-        ? '需先下載模型，且 App 必須含 Breeze runtime'
-        : disabled ? `${option.note} / 不支援自動偵測` : option.note,
-    };
+    const needsTeaModel = option.key === 'tea-asr' && !localModelStatus?.teaAsr;
+    return { ...option, disabled: needsTeaModel };
   });
   const meetingTurns = useMemo(() => buildMeetingTurns(meetingViewState.entries), [meetingViewState.entries]);
   // A meeting is open from start to end; while paused it is open but not listening.
   const isMeetingPaused = meetingViewState.sessionState === 'paused';
   const isMeetingStreaming = meetingViewState.sessionState === 'streaming' || meetingViewState.sessionState === 'connecting' || isMeetingPaused;
   const isMeetingConnecting = meetingViewState.sessionState === 'connecting';
-  const hasMeetingTranscript = meetingViewState.entries.length > 0 || Boolean(meetingViewState.partial);
+  const meetingPartials = useMemo(() => currentPartials(meetingViewState), [meetingViewState.partial, meetingViewState.partials]);
+  const hasMeetingTranscript = meetingViewState.entries.length > 0 || meetingPartials.length > 0;
   const activeTabMeta = SETTINGS_TAB_META[activeSettingsTab];
   const readyModelCount = subtitleModelEntries.filter((entry) => entry.ready).length;
   const topStatusLabel = getTopStatusLabel(activeSettingsTab, {
-    modelsReady,
-    meetingModelsReady,
+    engineReady: activeSettingsTab === 'meeting' ? meetingModelsReady : activeSettingsTab === 'dictation' ? dictationModelsReady : modelsReady,
+    standInReady: activeSettingsTab === 'dictation' && standInFor('dictation', draft.dictationSttModel, draft.dictationSourceLang) !== null,
     readyModelCount,
     totalModelCount: subtitleModelEntries.length,
     isDictationAutosaving,
-    dictationBlocked: !accessibilityPermission || !inputMonitoringPermission ? null
+    dictationBlocked: activeSettingsTab !== 'dictation' || !accessibilityPermission || !inputMonitoringPermission ? null
       : !inputMonitoringPermission.trusted ? 'hotkey'
       : !accessibilityPermission.trusted ? 'paste' : null,
   });
+  const topStatusWarns = ['快捷鍵未授權', '自動貼上未授權', '需要下載模型'].includes(topStatusLabel ?? '');
+  const contentRef = useRef<HTMLDivElement | null>(null);
+  // The captioning pages share one scroll container; start each at the top so the setup block does not jump.
+  useEffect(() => { contentRef.current?.scrollTo(0, 0); }, [activeSettingsTab]);
+
+  const microphoneOptions = inputDevices.map((device) => ({ value: device.id, label: device.label }));
+  const systemAudioOptions = [
+    { value: '__screencapturekit__', label: '系統音訊（免切換）' },
+    { value: '', label: '停用' },
+    ...loopbackDevices.map((device) => ({ value: device.id, label: device.label })),
+  ];
+  // A closed menu shows only the name and whether it is the default; descriptions sit in the notes below the fields.
+  const toEngineOptions = (feature: EngineFeature, options: ReadonlyArray<{ key: string; disabled?: boolean }>) =>
+    options.map((option) => ({
+      value: option.key,
+      label: `${engineMetrics(option.key)!.name}${option.key === DEFAULT_ENGINES[feature] ? '［預設］' : ''}${option.disabled ? '（未下載）' : ''}`,
+      disabled: option.disabled,
+    }));
+  // What the menu's surroundings say about the chosen engine: the figures of whatever will really run, and the way back.
+  function engineExtras(feature: EngineFeature, selected: string, sourceLang: string, restore: (value: string) => void) {
+    const standIn = standInFor(feature, selected, sourceLang);
+    const noModel = ['missing', 'failed', 'downloading'].includes(engineStatusOf(selected).state);
+    const noticed = defaultIsMissing(feature, selected);
+    return {
+      metrics: standIn ? summarizeEngine(standIn, engineMetrics(standIn)!.name) : summarizeEngine(selected, noModel ? '下載後' : undefined),
+      // With the notice below, this line only names the state: the explanation and the link are said once, there.
+      fallbackNote: noticed
+        ? (standIn ? '使用備用模型' : '目前無法使用')
+        : standIn ? `尚未下載，目前用 ${engineMetrics(standIn)!.name}` : undefined,
+      linkedBelow: noticed,
+      onRestoreDefault: selected === DEFAULT_ENGINES[feature] ? undefined : () => restore(DEFAULT_ENGINES[feature]),
+    };
+  }
+  function defaultIsMissing(feature: EngineFeature, selected: string) {
+    return selected === DEFAULT_ENGINES[feature] && ['missing', 'failed', 'unavailable'].includes(engineStatusOf(selected).state);
+  }
+  // Said once, in full, when this page's default has no model yet.
+  function missingDefaultNotice(feature: EngineFeature, selected: string, sourceLang: string) {
+    const status = engineStatusOf(selected);
+    if (!defaultIsMissing(feature, selected)) return null;
+    const metrics = engineMetrics(selected);
+    if (!metrics) return null;
+    const standIn = standInFor(feature, selected, sourceLang);
+    const size = metrics.downloadMB === null ? '' : `（約 ${formatDownload(metrics.downloadMB)}）`;
+    return (
+      <p className="session-default-missing" role="alert">
+        {status.state === 'unavailable'
+          ? `此版本未內建預設的 ${metrics.name}。`
+          : `預設的 ${metrics.name} 尚未下載${size}，不會自動下載。`}
+        {standIn
+          ? `目前語音輸入實際使用 ${engineMetrics(standIn)!.name}。`
+          : feature === 'dictation' ? '沒有可以代用的引擎，下載模型或改選其他引擎前無法語音輸入。' : '下載模型或改選其他引擎前無法開始。'}
+        {status.state === 'unavailable' ? null : <button type="button" className="session-link" onClick={openModels}>到「語音模型」下載</button>}
+      </p>
+    );
+  }
+  const sourceLanguageOptions = [
+    { value: 'auto', label: '自動偵測' },
+    { value: 'en', label: 'English' },
+    { value: 'zh-TW', label: '繁體中文' },
+    { value: 'ja', label: '日本語' },
+    { value: 'ko', label: '한국어' },
+  ];
+  const targetLanguageOptions = ['zh-TW', 'en', 'ja', 'ko'].map((value) => sourceLanguageOptions.find((option) => option.value === value)!);
+  const openModels = () => setActiveSettingsTab('models');
+  function checkScreenRecordingFor(value: string) {
+    if (value === '__screencapturekit__') {
+      window.app.checkScreenRecordingPermission().then(setScreenRecordingPermission).catch(() => {});
+    }
+  }
+  const screenRecordingMissing = screenRecordingPermission !== null && !screenRecordingPermission.granted;
+  const screenRecordingWarning = (
+    <div className="bc-inline-permission">
+      <div className="bc-inline-permission-copy">
+        <strong className="hotkey-permission-missing">螢幕錄製未授權</strong>
+        <p className="model-hint">請從左側「系統權限」完成授權。</p>
+      </div>
+    </div>
+  );
+
+  function renderSubtitleSetup() {
+    return (
+      <SessionSetup
+        source={{
+          microphone: {
+            value: draft.subtitleDeviceId,
+            options: [{ value: '__disabled__', label: '停用' }, ...microphoneOptions],
+            onChange: (value) => setDraft({ ...draft, subtitleDeviceId: value }),
+          },
+          systemAudio: {
+            value: draft.outputDeviceId,
+            options: systemAudioOptions,
+            onChange: (value) => { setDraft({ ...draft, outputDeviceId: value }); checkScreenRecordingFor(value); },
+          },
+        }}
+        engine={{
+          value: draft.sttModel,
+          options: toEngineOptions('subtitle', subtitleAsrOptions),
+          ...engineExtras('subtitle', draft.sttModel, draft.sourceLang, (value) => setDraft({ ...draft, sttModel: value })),
+          onChange: (value) => setDraft({ ...draft, sttModel: value }),
+          status: engineStatusOf(draft.sttModel),
+          runningNote: isSubtitleStreaming ? '字幕進行中，變更於下次開始生效' : undefined,
+          onOpenModels: openModels,
+        }}
+        language={{
+          value: draft.sourceLang,
+          options: sourceLanguageOptions,
+          onChange: (lang) => setDraft({
+            ...draft,
+            sourceLang: lang,
+            sttModel: resolveSttModelForSourceLang(lang, draft.sttModel),
+            targetLang: resolveTargetLangForSourceLang(lang, draft.targetLang, isTranslationEnabled(draft)),
+          }),
+        }}
+        translation={{
+          enabled: translationOn,
+          onToggle: (enabled) => setDraft({
+            ...draft,
+            translateModel: enabled ? 'apple-translation' : 'disabled',
+            targetLang: enabled && draft.targetLang === draft.sourceLang
+              ? getDefaultSubtitleTargetLang(draft.sourceLang)
+              : draft.targetLang,
+          }),
+          target: {
+            value: draft.targetLang,
+            options: targetLanguageOptions,
+            onChange: (value) => setDraft({ ...draft, targetLang: value }),
+          },
+        }}
+      >
+        {missingDefaultNotice('subtitle', draft.sttModel, draft.sourceLang)}
+        <p>
+          {draft.sttModel === 'apple-stt'
+            ? 'Apple 原生語音：macOS 內建；自動偵測時以繁體中文辨識（中英夾雜可，純英文請選 English）。'
+            : draft.sttModel === 'sensevoice'
+              ? 'SenseVoice：本地多語，可處理混語場景。'
+              : 'Groq Whisper：雲端辨識，需網路。'}
+        </p>
+        {draft.sttModel === 'groq-whisper' && (
+          <div className="bc-inline-field">
+            <label className="settings-label">
+              <span>Groq API Key</span>
+              <input
+                type="password"
+                value={draft.dictationCloudApiKey}
+                onChange={(event) => setDraft({ ...draft, dictationCloudApiKey: event.target.value })}
+                placeholder="gsk_..."
+                autoComplete="off"
+                spellCheck={false}
+              />
+            </label>
+            <p className="model-hint">Groq Whisper 會把字幕音訊送到雲端做語音辨識；翻譯仍維持你目前的翻譯引擎設定。</p>
+          </div>
+        )}
+        {draft.outputDeviceId === '__screencapturekit__' && screenRecordingMissing ? screenRecordingWarning : null}
+      </SessionSetup>
+    );
+  }
+
+  function meetingSetupCollapse() {
+    if (!isMeetingSetupCollapsible(meetingViewState.sessionState)) return undefined;
+    const collapsed = isMeetingSetupCollapsed(meetingViewState, meetingSetupChoice);
+    const labelOf = (options: ReadonlyArray<{ value: string; label: string }>, value: string) => options.find((option) => option.value === value)?.label ?? value;
+    const microphone = labelOf(microphoneOptions, draft.meetingMicDeviceId);
+    const systemAudio = labelOf(systemAudioOptions, draft.meetingSystemAudioDeviceId);
+    const language = labelOf(sourceLanguageOptions, draft.meetingSourceLang);
+    return {
+      collapsed,
+      onToggle: () => setMeetingSetupChoice({ sessionId: meetingViewState.activeSessionId, expanded: collapsed }),
+      summary: [
+        ...(draft.meetingSourceMode === 'dual' ? [microphone, systemAudio] : draft.meetingSourceMode === 'microphone' ? [microphone, '只收麥克風'] : [systemAudio, '只收系統音訊']),
+        labelOf(toEngineOptions('meeting', meetingAsrOptions), draft.meetingSttModel),
+        meetingTranslationOn ? `${language} → ${labelOf(targetLanguageOptions, draft.meetingTargetLang)}` : `${language}，不翻譯`,
+      ],
+      alerts: draft.meetingSystemAudioDeviceId === '__screencapturekit__' && screenRecordingMissing ? screenRecordingWarning : null,
+    };
+  }
+
+  function renderMeetingSetup() {
+    return (
+      <SessionSetup
+        collapse={meetingSetupCollapse()}
+        source={{
+          microphone: {
+            value: draft.meetingMicDeviceId,
+            options: microphoneOptions,
+            onChange: (value) => setDraft({ ...draft, meetingMicDeviceId: value }),
+          },
+          systemAudio: {
+            value: draft.meetingSystemAudioDeviceId,
+            options: systemAudioOptions,
+            onChange: (value) => { setDraft({ ...draft, meetingSystemAudioDeviceId: value }); checkScreenRecordingFor(value); },
+          },
+          mode: {
+            value: draft.meetingSourceMode,
+            options: [
+              { value: 'dual', label: '雙來源（推薦）' },
+              { value: 'system-audio', label: '只收系統音訊' },
+              { value: 'microphone', label: '只收麥克風' },
+            ],
+            onChange: (value) => setDraft({ ...draft, meetingSourceMode: value as AppSettings['meetingSourceMode'] }),
+          },
+        }}
+        engine={{
+          value: draft.meetingSttModel,
+          options: toEngineOptions('meeting', meetingAsrOptions),
+          ...engineExtras('meeting', draft.meetingSttModel, draft.meetingSourceLang, (value) => setDraft({ ...draft, meetingSttModel: value })),
+          onChange: (value) => setDraft({ ...draft, meetingSttModel: value }),
+          disabled: isMeetingStreaming,
+          status: engineStatusOf(draft.meetingSttModel),
+          runningNote: isMeetingStreaming ? '會議進行中無法更換，結束後可選' : undefined,
+          onOpenModels: openModels,
+        }}
+        language={{
+          value: draft.meetingSourceLang,
+          options: sourceLanguageOptions,
+          onChange: (lang) => setDraft({ ...draft, meetingSourceLang: lang, meetingSttModel: resolveSttModelForSourceLang(lang, draft.meetingSttModel) }),
+        }}
+        translation={{
+          enabled: meetingTranslationOn,
+          onToggle: (enabled) => setDraft({ ...draft, meetingTranslateModel: enabled ? 'apple-translation' : 'disabled' }),
+          target: {
+            value: draft.meetingTargetLang,
+            options: targetLanguageOptions,
+            onChange: (value) => setDraft({ ...draft, meetingTargetLang: value }),
+          },
+        }}
+      >
+        {missingDefaultNotice('meeting', draft.meetingSttModel, draft.meetingSourceLang)}
+        {draft.meetingSttModel === 'sensevoice' ? <p>SenseVoice 適合多人交替說話情境。</p> : null}
+        {draft.meetingSttModel === 'tea-asr' ? <p>TEA-ASR 會在偵測到說話停頓後辨識該段，適合台灣華語與中英混說，不支援日語、韓語；不提供連續 partial 字幕。</p> : null}
+        {draft.meetingSttModel === 'apple-stt' ? <p>Apple 原生語音邊說邊出字，不需下載模型；中英夾雜與語速很快時準確度較差，且會議中無法暫停收音。</p> : null}
+        <p>會議通常需要同時收本機與遠端聲音，建議使用雙來源。</p>
+        {draft.meetingSystemAudioDeviceId === '__screencapturekit__' && screenRecordingMissing ? screenRecordingWarning : null}
+      </SessionSetup>
+    );
+  }
+
+  function renderDictationSetup() {
+    return (
+      <SessionSetup
+        source={{
+          microphone: {
+            value: draft.dictationDeviceId,
+            options: [{ value: SYSTEM_DEFAULT_DEVICE_ID, label: '跟隨系統預設輸入裝置' }, ...microphoneOptions],
+            onChange: (value) => setDraft({ ...draft, dictationDeviceId: value }),
+          },
+        }}
+        engine={{
+          value: draft.dictationSttModel,
+          options: toEngineOptions('dictation', dictationAsrOptions),
+          ...engineExtras('dictation', draft.dictationSttModel, draft.dictationSourceLang, (value) => setDraft({ ...draft, dictationSttModel: value })),
+          onChange: (value) => setDraft({ ...draft, dictationSttModel: value }),
+          status: engineStatusOf(draft.dictationSttModel),
+          onOpenModels: openModels,
+        }}
+      >
+        {missingDefaultNotice('dictation', draft.dictationSttModel, draft.dictationSourceLang)}
+        <p>{draft.dictationSttModel === 'groq-whisper'
+          ? 'Groq Whisper 是雲端辨識，聲音會傳到 Groq。'
+          : draft.dictationSttModel === 'tea-asr'
+              ? 'TEA-ASR 是台灣華語與中英混說調校的模型，會參考個人詞庫與熱詞，閒置 3 分鐘後釋放記憶體。只支援中文與英文，不支援日語、韓語（請改選其他引擎）。'
+            : draft.dictationSttModel === 'breeze-gguf'
+              ? 'Breeze 專為台灣中文與中英混說調校，閒置 3 分鐘後釋放記憶體；輸出不帶標點（建議開啟潤飾）。'
+              : 'Apple 原生語音是 macOS 內建辨識。'}</p>
+      </SessionSetup>
+    );
+  }
+
   const sidebarStatuses = [
     {
       key: 'subtitle',
@@ -1252,7 +1528,7 @@ function SettingsView({
     meetingInsightsRequestId.current += 1;
     setIsMeetingCopilotLoading(false);
     meetingViewState.clearEntries();
-    setMeetingCopilotInsights(null);
+    setMeetingCopilotInsights(null); setRetranscribeResult(null); setRetranscribeError(null);
     setMeetingCopilotError(null);
     setMeetingActionError(null);
   }
@@ -1264,7 +1540,7 @@ function SettingsView({
       await savePreferences();
       await window.app.startSession(buildSessionConfig(nextSettings, 'meeting'));
       meetingInsightsRequestId.current += 1; setIsMeetingCopilotLoading(false);
-      setMeetingCopilotInsights(null); setMeetingCopilotError(null);
+      setMeetingCopilotInsights(null); setMeetingCopilotError(null); setRetranscribeResult(null); setRetranscribeError(null);
     } catch (error) { setMeetingActionError(error instanceof Error ? error.message : '開始會議失敗'); }
     finally { setMeetingActionPending(false); }
   }
@@ -1319,15 +1595,9 @@ function SettingsView({
       const speakerLabel = getMeetingSpeakerLabel(draft, turn.speakerKind, turn.source, turn.speakerLabel, turn.speakerId);
       return turnLines(turn).map((line) => `[${formatMeetingTimestamp(line.startedAtMs ?? turn.startedAtMs)}${turn.isFinal ? '' : ' / 未定稿'}] ${speakerLabel}: ${line.sourceText}${includeTranslations && line.translatedText ? `\n${line.translatedText}` : ''}`);
     });
-    if (meetingViewState.partial?.sourceText) {
-      const speakerLabel = getMeetingSpeakerLabel(
-        draft,
-        meetingViewState.partial.speakerKind,
-        meetingViewState.partial.source,
-        meetingViewState.partial.speakerLabel,
-        meetingViewState.partial.speakerId,
-      );
-      finalLines.push(`[正在說話] ${speakerLabel}: ${meetingViewState.partial.sourceText}`);
+    for (const partial of meetingPartials) {
+      const speakerLabel = getMeetingSpeakerLabel(draft, partial.speakerKind, partial.source, partial.speakerLabel, partial.speakerId);
+      finalLines.push(`[正在說話] ${speakerLabel}: ${partial.sourceText}`);
     }
     return finalLines.join('\n').trim();
   }
@@ -1366,6 +1636,53 @@ function SettingsView({
       if (requestId === meetingInsightsRequestId.current) setMeetingCopilotError(error instanceof Error ? error.message : '產生會議洞察失敗。');
     } finally {
       if (requestId === meetingInsightsRequestId.current) setIsMeetingCopilotLoading(false);
+    }
+  }
+
+  // The newest transcript builder, read by a timer that must not restart whenever a caption arrives.
+  const buildTranscriptRef = useRef(buildMeetingCopilotTranscript);
+  buildTranscriptRef.current = buildMeetingCopilotTranscript;
+  const liveNotesLengthRef = useRef(0);
+  useEffect(() => {
+    if (!isMeetingStreaming || !draft.meetingLiveNotes) { liveNotesLengthRef.current = 0; return undefined; }
+    const timer = window.setInterval(() => {
+      const text = buildTranscriptRef.current();
+      // Only once enough new talk has piled up; the main process summarises one finished part per call.
+      if (text.length - liveNotesLengthRef.current < 1500) return;
+      liveNotesLengthRef.current = text.length;
+      void window.app.warmMeetingNotes({ transcriptText: text, targetLang: draft.meetingTargetLang || 'zh-TW' }).catch(() => undefined);
+    }, 60_000);
+    return () => window.clearInterval(timer);
+  }, [isMeetingStreaming, draft.meetingLiveNotes, draft.meetingTargetLang]);
+
+  async function handleRetranscribe() {
+    setRetranscribeError(null); setRetranscribeResult(null); setRetranscribeProgress(0);
+    const unsubscribe = window.app.subscribe('meeting:retranscribe-progress', (fraction) => setRetranscribeProgress(fraction));
+    try {
+      setRetranscribeResult(await window.app.retranscribeMeeting());
+    } catch (error) {
+      setRetranscribeError(error instanceof Error ? error.message : '重轉失敗。');
+    } finally {
+      unsubscribe(); setRetranscribeProgress(null);
+    }
+  }
+
+  async function handleGenerateMeetingFullNotes(fromText?: string) {
+    const transcriptText = fromText ?? buildMeetingCopilotTranscript();
+    if (!transcriptText) {
+      setMeetingFullNotesError('目前還沒有可分析的會議逐字稿。');
+      return;
+    }
+    const requestId = ++meetingFullNotesRequestId.current;
+    setIsMeetingFullNotesLoading(true);
+    setMeetingFullNotesError(null);
+    try {
+      const result = await window.app.generateMeetingFullNotes({ transcriptText, targetLang: draft.meetingTargetLang || 'zh-TW' });
+      if (requestId === meetingFullNotesRequestId.current) setMeetingFullNotes(result);
+    } catch (error) {
+      if (requestId === meetingFullNotesRequestId.current) setMeetingFullNotesError(error instanceof Error ? error.message : '產生會議記錄失敗。');
+    } finally {
+      if (requestId === meetingFullNotesRequestId.current) setIsMeetingFullNotesLoading(false);
     }
   }
 
@@ -1611,12 +1928,26 @@ function SettingsView({
             <p className="va-description">{activeTabMeta.description}</p>
           </div>
           <div className="va-header-actions">
-            <div className={activeSettingsTab === 'dictation' && (topStatusLabel === '快捷鍵未授權' || topStatusLabel === '自動貼上未授權') ? 'va-top-pill va-top-pill-warn' : 'va-top-pill'}>
-              <span className="va-top-pill-check" aria-hidden="true">{activeSettingsTab === 'dictation' && (topStatusLabel === '快捷鍵未授權' || topStatusLabel === '自動貼上未授權') ? '!' : '✓'}</span>
+            <div className={topStatusWarns ? 'va-top-pill va-top-pill-warn' : 'va-top-pill'}>
+              <span className="va-top-pill-check" aria-hidden="true">{topStatusWarns ? '!' : '✓'}</span>
               <span>{topStatusLabel}</span>
             </div>
           </div>
         </header>
+
+        {draft.engineMigrationNotice?.length ? (
+          <div className="va-engine-notice-row">
+            <div className="va-engine-notice" role="status">
+              <div>
+                <strong>部分辨識引擎已移除，已替你換成其他引擎</strong>
+                {draft.engineMigrationNotice.map((change) => (
+                  <p key={change.feature}>{SETTINGS_TAB_META[change.feature].title}：{PRUNED_ENGINES[change.from]} → {engineMetrics(change.to)?.name ?? change.to}</p>
+                ))}
+              </div>
+              <button className="bc-btn" type="button" onClick={() => setDraft({ ...draft, engineMigrationNotice: [] })}>知道了</button>
+          </div>
+          </div>
+        ) : null}
 
         <div className="va-content va-permissions-page" hidden={activeSettingsTab !== 'permissions'}>
         <SetupPanel
@@ -1629,7 +1960,8 @@ function SettingsView({
           needsSpeech={[draft.sttModel, draft.meetingSttModel, draft.dictationSttModel].includes('apple-stt')}
         />
         </div>
-        <div className={`va-content va-content-${activeSettingsTab}`} hidden={activeSettingsTab === 'permissions'}>
+        <div ref={contentRef} className={`va-content va-content-${activeSettingsTab}`} hidden={activeSettingsTab === 'permissions'}>
+        {activeSettingsTab === 'subtitle' ? renderSubtitleSetup() : activeSettingsTab === 'meeting' ? renderMeetingSetup() : activeSettingsTab === 'dictation' ? renderDictationSetup() : null}
         {activeSettingsTab === 'dictation' && (
         <div className="va-grid-panel va-grid-panel-dictation">
           {/* Without Input Monitoring the hotkey helper exits at once, so nothing happens when the key is held; say so here
@@ -1676,7 +2008,7 @@ function SettingsView({
             </article>
           ) : null}
           <article className="va-card va-hero-card">
-            <div className="va-dictation-hero-icon" aria-hidden="true"><AppGlyph name="mic" size={42} /></div>
+            <div className="va-dictation-hero-icon" aria-hidden="true"><AppGlyph name="mic" size={28} /></div>
             <div className="va-hero-copy">
               <span className="va-hero-badge">Push to talk</span>
               <h3 className="va-hero-title">按住快捷鍵說話</h3>
@@ -1693,14 +2025,7 @@ function SettingsView({
               </div>
             </div>
             <div className="va-hero-toggle">
-              <label className="toggle-row subtitle-toggle-row">
-                <input
-                  type="checkbox"
-                  checked={draft.dictationEnabled}
-                  onChange={(event) => setDraft({ ...draft, dictationEnabled: event.target.checked })}
-                />
-                <span className="sr-only">啟用語音輸入快捷鍵</span>
-              </label>
+              <Switch label="啟用語音輸入快捷鍵" checked={draft.dictationEnabled} onChange={(checked) => setDraft({ ...draft, dictationEnabled: checked })} />
             </div>
           </article>
 
@@ -1715,6 +2040,7 @@ function SettingsView({
                   <strong>主鍵</strong>
                 </div>
                 <select
+                  aria-label="主鍵"
                   value={draft.dictationHotkey.keyCode}
                   onChange={(event) => {
                     const keyCode = Number(event.target.value);
@@ -1768,46 +2094,16 @@ function SettingsView({
 
           <article className="va-card va-card-bodyless">
             <div className="bc-card-header">
-              <h3 className="bc-card-title">輸出與引擎</h3>
-              <p className="bc-card-hint">設定收音裝置、辨識模型與輸出方式。</p>
+              <h3 className="bc-card-title">收音與輸出</h3>
+              <p className="bc-card-hint">麥克風待命與辨識結果的輸出方式。</p>
             </div>
             <div className="bc-card-body">
               <div className="va-row">
                 <div className="va-row-copy">
-                  <strong>輸入裝置</strong>
+                  <strong>麥克風待命（不漏開頭）</strong>
+                  <p>語音輸入開啟時保持麥克風開著，按下快捷鍵會連同按下前約 0.45 秒的聲音一起辨識，開頭不會被截掉。代價是麥克風圖示會一直亮著；聲音只暫存在記憶體，不按快捷鍵就不會被辨識或儲存。</p>
                 </div>
-                <select
-                  value={draft.dictationDeviceId}
-                  onChange={(event) => setDraft({ ...draft, dictationDeviceId: event.target.value })}
-                >
-                  <option value={SYSTEM_DEFAULT_DEVICE_ID}>跟隨系統預設輸入裝置</option>
-                  {inputDevices.map((device) => (
-                    <option key={device.id} value={device.id}>{device.label}</option>
-                  ))}
-                </select>
-              </div>
-              <div className="va-divider" />
-              <div className="va-row">
-                <div className="va-row-copy">
-                  <strong>辨識引擎</strong>
-                  <p>{draft.dictationSttModel === 'groq-whisper'
-                    ? 'Groq Whisper 適合混語與專有名詞。'
-                    : draft.dictationSttModel === 'breeze-asr-25'
-                      ? 'Breeze 會在放開按鍵後離線批次辨識，適合台灣中文與中英混說。'
-                      : draft.dictationSttModel === 'breeze-gguf'
-                        ? 'Breeze 輕量版專為台灣中文與中英混說調校，我們的測試中最準；使用中約佔 1.4 GB 記憶體，閒置 3 分鐘後釋放，放開後約 1 秒出字且不帶標點（建議開啟潤飾）。'
-                        : draft.dictationSttModel === 'qwen3-asr'
-                        ? 'Qwen3-ASR 會參考你的個人詞庫與熱詞，中英夾雜最準；使用中約佔 1 GB 記憶體，閒置 3 分鐘後釋放。'
-                        : 'Apple STT / 本地模型較適合快速回應。'}</p>
-                </div>
-                <select
-                  value={draft.dictationSttModel}
-                  onChange={(event) => setDraft({ ...draft, dictationSttModel: event.target.value })}
-                >
-                  {dictationAsrOptions.map((option) => (
-                    <option key={option.key} value={option.key} disabled={option.disabled}>{option.label}（{option.note}）</option>
-                  ))}
-                </select>
+                <Switch label="麥克風待命" checked={draft.dictationWarmMicEnabled} onChange={(checked) => setDraft({ ...draft, dictationWarmMicEnabled: checked })} />
               </div>
               <div className="va-divider" />
               <div className="va-row">
@@ -1816,6 +2112,7 @@ function SettingsView({
                   {draft.dictationOutputAction !== 'copy' ? <p>自動貼上需要 Accessibility 權限。</p> : null}
                 </div>
                 <select
+                  aria-label="輸出方式"
                   value={draft.dictationOutputAction}
                   onChange={(event) => setDraft({ ...draft, dictationOutputAction: event.target.value as DictationOutputAction })}
                 >
@@ -1877,7 +2174,7 @@ function SettingsView({
                         <strong>{option.title}</strong>
                         <span>{option.hint}</span>
                       </span>
-                      <span className={active ? 'va-choice-check active' : 'va-choice-check'} aria-hidden="true">✓</span>
+                      <span className={active ? 'va-choice-check active' : 'va-choice-check'} aria-hidden="true" />
                     </button>
                   );
                 })}
@@ -1916,19 +2213,19 @@ function SettingsView({
                   <div className="va-row va-row-align-top">
                     <div className="va-row-copy">
                       <strong>處理模式</strong>
-                      <p>忠實修正只修錯字；潤飾整理會幫你做語句整理。</p>
+                      <p>忠實修正只補標點、不改用字；潤飾整理另外刪除贅詞、重複和說錯重講的部分。</p>
                     </div>
-                    <div className="va-segmented" role="tablist" aria-label="處理模式">
+                    <div className="bc-segmented" role="tablist" aria-label="處理模式">
                       <button
                         type="button"
-                        className={draft.dictationOutputStyle === 'literal' ? 'va-segmented-button active' : 'va-segmented-button'}
+                        className={draft.dictationOutputStyle === 'literal' ? 'bc-segmented-option active' : 'bc-segmented-option'}
                         onClick={() => setDraft({ ...draft, dictationOutputStyle: 'literal' })}
                       >
                         忠實修正
                       </button>
                       <button
                         type="button"
-                        className={draft.dictationOutputStyle === 'polished' ? 'va-segmented-button active' : 'va-segmented-button'}
+                        className={draft.dictationOutputStyle === 'polished' ? 'bc-segmented-option active' : 'bc-segmented-option'}
                         onClick={() => setDraft({ ...draft, dictationOutputStyle: 'polished' })}
                       >
                         潤飾整理
@@ -1966,190 +2263,6 @@ function SettingsView({
         {activeSettingsTab === 'subtitle' && (
         <div className="subtitle-workspace settings-content-grid">
           <div className="subtitle-grid-panel">
-            <article className="va-card subtitle-language-card">
-              <div className="bc-card-header">
-                <h3 className="bc-card-title">語言設定</h3>
-                <p className="bc-card-hint">辨識來源語言，並選擇翻譯目標。</p>
-              </div>
-              <div className="subtitle-language-body">
-                <div className="subtitle-language-box">
-                  <span className="subtitle-language-label">來源</span>
-                  <div className="subtitle-language-row">
-                    <span className="subtitle-language-badge subtitle-language-badge-source">
-                      {draft.sourceLang === 'auto' ? '🌐' : draft.sourceLang === 'zh-TW' ? '繁' : draft.sourceLang === 'ja' ? '日' : draft.sourceLang === 'ko' ? '한' : 'EN'}
-                    </span>
-                    <select value={draft.sourceLang} onChange={(event) => {
-                      const lang = event.target.value;
-                      setDraft({
-                        ...draft,
-                        sourceLang: lang,
-                        sttModel: resolveSttModelForSourceLang(lang, draft.sttModel),
-                        targetLang: resolveTargetLangForSourceLang(lang, draft.targetLang, isTranslationEnabled(draft)),
-                      });
-                    }}>
-                      <option value="auto">自動偵測</option>
-                      <option value="en">English</option>
-                      <option value="zh-TW">繁體中文</option>
-                      <option value="ja">日本語</option>
-                      <option value="ko">한국어</option>
-                    </select>
-                  </div>
-                </div>
-                <div className="subtitle-language-arrow" aria-hidden="true">→</div>
-                <div className={`subtitle-language-box${translationOn ? '' : ' subtitle-language-box-disabled'}`}>
-                  <span className="subtitle-language-label">翻譯成</span>
-                  <div className="subtitle-language-row">
-                    <span className="subtitle-language-badge subtitle-language-badge-target">
-                      {draft.targetLang === 'zh-TW' ? '繁' : draft.targetLang === 'ja' ? '日' : draft.targetLang === 'ko' ? '한' : 'EN'}
-                    </span>
-                    <select value={draft.targetLang} onChange={(event) => setDraft({ ...draft, targetLang: event.target.value })} disabled={!translationOn}>
-                      <option value="zh-TW">繁體中文</option>
-                      <option value="en">English</option>
-                      <option value="ja">日本語</option>
-                      <option value="ko">한국어</option>
-                    </select>
-                  </div>
-                </div>
-              </div>
-              <div className="subtitle-language-footer">
-                <div>
-                  <strong className="subtitle-language-footer-title">啟用雙語字幕</strong>
-                  <p className="subtitle-language-footer-hint">原文和譯文同時顯示在浮動視窗。</p>
-                </div>
-                <label className="toggle-row subtitle-toggle-row">
-                  <input
-                    type="checkbox"
-                    checked={translationOn}
-                    onChange={(event) => setDraft({
-                      ...draft,
-                      translateModel: event.target.checked ? 'apple-translation' : 'disabled',
-                      targetLang: event.target.checked
-                        ? (draft.targetLang === draft.sourceLang
-                          ? getDefaultSubtitleTargetLang(draft.sourceLang)
-                          : draft.targetLang)
-                        : draft.targetLang,
-                    })}
-                  />
-                  <span className="sr-only">啟用雙語字幕</span>
-                </label>
-              </div>
-            </article>
-
-            <div className="subtitle-settings-column">
-            <article className="va-card va-card-bodyless">
-              <div className="bc-card-header">
-                <h3 className="bc-card-title">音訊來源</h3>
-                <p className="bc-card-hint">字幕會依照這些裝置辨識。</p>
-              </div>
-              <div className="bc-card-body">
-                <div className="bc-device-row">
-                  <div className="bc-device-copy">
-                    <div>
-                      <strong>麥克風</strong>
-                    </div>
-                  </div>
-                  <select
-                    value={draft.subtitleDeviceId}
-                    onChange={(event) => setDraft({ ...draft, subtitleDeviceId: event.target.value })}
-                  >
-                    <option value="__disabled__">停用</option>
-                    {inputDevices.map((device) => (
-                      <option key={device.id} value={device.id}>
-                        {device.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div className="bc-row-divider" />
-                <div className="bc-device-row">
-                  <div className="bc-device-copy">
-                    <div>
-                      <strong>系統音訊</strong>
-                      <p>用於捕捉會議軟體或影片的聲音。</p>
-                    </div>
-                  </div>
-                  <select value={draft.outputDeviceId} onChange={(event) => {
-                    const value = event.target.value;
-                    setDraft({ ...draft, outputDeviceId: value });
-                    if (value === '__screencapturekit__') {
-                      window.app.checkScreenRecordingPermission().then(setScreenRecordingPermission).catch(() => {});
-                    }
-                  }}>
-                    <option value="__screencapturekit__">系統音訊（免切換）</option>
-                    <option value="">停用</option>
-                    {loopbackDevices.map((device) => (
-                      <option key={device.id} value={device.id}>
-                        {device.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                {draft.outputDeviceId === '__screencapturekit__' && screenRecordingPermission !== null && !screenRecordingPermission.granted && (
-                  <div className="bc-inline-permission">
-                    <div className="bc-inline-permission-copy">
-                      <strong className="hotkey-permission-missing">螢幕錄製未授權</strong>
-                      <p className="model-hint">請從左側「系統權限」完成授權。</p>
-                    </div>
-                    {subtitleActionError && <p className="error-text">{subtitleActionError}</p>}
-                  </div>
-                )}
-              </div>
-            </article>
-
-            <article className="va-card va-card-bodyless">
-              <div className="bc-card-header">
-                <h3 className="bc-card-title">辨識引擎</h3>
-                <p className="bc-card-hint">依需求選擇；來源語言為自動偵測時，僅能使用支援多語的引擎。</p>
-              </div>
-              <div className="bc-card-body">
-                <div className="bc-simple-row">
-                  <div className="bc-simple-copy">
-                    <strong>語音辨識</strong>
-                    <p>
-                      {draft.sttModel === 'apple-stt'
-                        ? 'Apple STT：本地、最快，固定語言優先。'
-                        : draft.sttModel === 'sensevoice'
-                          ? 'SenseVoice：本地多語，可處理混語場景。'
-                          : 'Groq Whisper：雲端高品質，需網路。'}
-                    </p>
-                  </div>
-                  <select
-                    value={draft.sttModel}
-                    onChange={(event) => {
-                      const nextModel = event.target.value;
-                      setDraft({
-                        ...draft,
-                        sttModel: nextModel,
-                        translateModel: draft.translateModel,
-                      });
-                    }}
-                  >
-                    {subtitleAsrOptions.map((option) => (
-                      <option key={option.key} value={option.key} disabled={option.disabled}>{option.label}（{option.note}）</option>
-                    ))}
-                  </select>
-                </div>
-                {draft.sttModel === 'groq-whisper' && (
-                  <div className="bc-inline-field">
-                    <label className="settings-label">
-                      <span>Groq API Key</span>
-                      <input
-                        type="password"
-                        value={draft.dictationCloudApiKey}
-                        onChange={(event) => setDraft({ ...draft, dictationCloudApiKey: event.target.value })}
-                        placeholder="gsk_..."
-                        autoComplete="off"
-                        spellCheck={false}
-                      />
-                    </label>
-                    <p className="model-hint">Groq Whisper 會把字幕音訊送到雲端做語音辨識；翻譯仍維持你目前的翻譯引擎設定。</p>
-                  </div>
-                )}
-
-              </div>
-            </article>
-            </div>
-
             <div className="subtitle-settings-column">
             <article className="va-card va-card-bodyless">
               <div className="bc-card-header">
@@ -2187,9 +2300,9 @@ function SettingsView({
                     <span>{draft.partialStableMs}ms</span>
                   </div>
                 </div>
-                <div className="bc-inline-permission-actions">
+                <div className="va-card-actions">
               <button
-                className="button-secondary va-button-secondary"
+                className="bc-btn"
                 type="button"
                 onClick={async () => {
                   setSubtitleActionError(null);
@@ -2202,7 +2315,9 @@ function SettingsView({
                 </div>
               </div>
             </article>
+            </div>
 
+            <div className="subtitle-settings-column">
             <article className="va-card va-card-bodyless">
               <div className="bc-card-header">
                 <h3 className="bc-card-title">儲存字幕</h3>
@@ -2213,16 +2328,14 @@ function SettingsView({
                   <div className="bc-simple-copy">
                     <strong>儲存字幕記錄</strong>
                   </div>
-                  <label className="toggle-row subtitle-toggle-row">
-                    <input type="checkbox" checked={draft.saveEnabled} onChange={(event) => setDraft({ ...draft, saveEnabled: event.target.checked })} />
-                    <span className="sr-only">儲存字幕記錄</span>
-                  </label>
+                  <Switch label="儲存字幕記錄" checked={draft.saveEnabled} onChange={(checked) => setDraft({ ...draft, saveEnabled: checked })} />
                 </div>
                 {draft.saveEnabled && (
                   <div className="save-path-row bc-save-row">
                     <span className="save-path-text">{draft.saveDirectory || '~/Documents/BiCaption'}</span>
                     <button
-                      className="secondary"
+                      className="bc-btn"
+                      type="button"
                       onClick={async () => {
                         const dir = await window.app.chooseSaveDirectory();
                         if (dir) {
@@ -2233,7 +2346,7 @@ function SettingsView({
                       選擇
                     </button>
                     {draft.saveDirectory && (
-                      <button className="secondary" onClick={() => window.app.openSaveDirectory(draft.saveDirectory)}>
+                      <button className="bc-btn" type="button" onClick={() => window.app.openSaveDirectory(draft.saveDirectory)}>
                         開啟
                       </button>
                     )}
@@ -2252,7 +2365,7 @@ function SettingsView({
               settings={draft}
               entries={meetingViewState.entries}
               turns={meetingTurns}
-              partial={meetingViewState.partial}
+              partials={meetingPartials}
               translationOn={meetingTranslationOn}
               sessionState={meetingViewState.sessionState}
               isStreaming={isMeetingStreaming}
@@ -2296,7 +2409,60 @@ function SettingsView({
                   >
                     整場會議
                   </button>
+                  <button
+                    className="bc-btn"
+                    type="button"
+                    disabled={!hasMeetingTranscript || isMeetingFullNotesLoading}
+                    onClick={() => { void handleGenerateMeetingFullNotes(); }}
+                  >
+                    {isMeetingFullNotesLoading ? '整理中（長會議需數分鐘）' : '完整會議記錄'}
+                  </button>
                 </div>
+                <div className="va-meeting-insight-actions">
+                  <button className="bc-btn" type="button" disabled={retranscribeProgress !== null || retranscribeNeedsModel} onClick={() => { void handleRetranscribe(); }}>
+                    {retranscribeProgress !== null ? `重轉中 ${Math.round(retranscribeProgress * 100)}%` : '重轉最近一場錄音'}
+                  </button>
+                  {retranscribeProgress !== null ? (
+                    <button className="bc-btn" type="button" onClick={() => { void window.app.cancelRetranscribeMeeting(); }}>取消</button>
+                  ) : null}
+                </div>
+                <p className="model-hint">用 TEA-ASR（沒下載時用 Breeze）重新辨識最近一場的存檔錄音，產生「候選版本」檔案供你比對，原逐字稿不會被改動；是否比原稿準需要你自己核對。需要有開啟「儲存逐字稿」。只適用中文與英文的會議，日語、韓語會議無法重轉。</p>
+                {retranscribeNeedsModel ? (
+                  <p className="session-default-missing">
+                    TEA-ASR 與 Breeze 都還沒下載，目前無法重轉。
+                    <button type="button" className="session-link" onClick={openModels}>到「語音模型」下載</button>
+                  </p>
+                ) : null}
+                {retranscribeError ? <p className="error-text">{retranscribeError}</p> : null}
+                {retranscribeResult ? (
+                  <section className="va-meeting-insight-section">
+                    <h4>重轉完成</h4>
+                    <p className="model-hint">
+                      {retranscribeResult.meta.segments} 段（原稿 {retranscribeResult.meta.oldSegments} 段），錄音 {Math.round(retranscribeResult.meta.audioSeconds / 60)} 分鐘，耗時 {Math.round(retranscribeResult.meta.elapsedSeconds)} 秒。
+                      說話者標籤由原稿時間推定，其中 {retranscribeResult.meta.undecidedLabels} 段為「未定／混合」。
+                      {retranscribeResult.meta.alignment !== 'aligned' ? `時間對齊：${retranscribeResult.meta.alignment}。` : ''}
+                    </p>
+                    <p className="model-hint">候選檔：{retranscribeResult.candidatePath}</p>
+                    <button className="bc-btn" type="button" disabled={isMeetingFullNotesLoading} onClick={() => { void handleGenerateMeetingFullNotes(retranscribeResult.transcriptText); }}>
+                      用重轉稿產生完整會議記錄
+                    </button>
+                  </section>
+                ) : null}
+                {meetingFullNotesError ? <p className="error-text">{meetingFullNotesError}</p> : null}
+                {meetingFullNotes ? (
+                  <section className="va-meeting-insight-section">
+                    <h4>完整會議記錄</h4>
+                    <p className="model-hint">
+                      分 {meetingFullNotes.coverage.parts} 段整理，涵蓋約 {Math.min(100, Math.round(meetingFullNotes.coverage.analyzedChars * 100 / Math.max(1, meetingFullNotes.coverage.totalChars)))}% 逐字稿
+                      {meetingFullNotes.partial ? `；有 ${meetingFullNotes.coverage.failedParts} 段失敗，結果不完整` : ''}。由本機 AI 產生，辨識錯字會連帶影響內容，請對照原文。
+                    </p>
+                    {meetingFullNotes.unverifiedNumbers.length > 0 ? (
+                      <p className="error-text">下列數字在逐字稿中找不到，請核對：{meetingFullNotes.unverifiedNumbers.join('、')}</p>
+                    ) : null}
+                    <pre className="va-meeting-notes-md">{meetingFullNotes.markdown}</pre>
+                    <button className="bc-btn" type="button" onClick={() => { void navigator.clipboard.writeText(meetingFullNotes.markdown); }}>複製 Markdown</button>
+                  </section>
+                ) : null}
                 {meetingCopilotInsights?.coverage ? (
                   <p className="model-hint">
                     已分析 {meetingCopilotInsights.coverage.windows - meetingCopilotInsights.coverage.failedWindows} / {meetingCopilotInsights.coverage.windows} 段，
@@ -2356,75 +2522,6 @@ function SettingsView({
               <div className="va-meeting-settings-column">
               <article className="va-card va-card-bodyless">
                 <div className="bc-card-header">
-                  <h3 className="bc-card-title">收音來源</h3>
-                  <p className="bc-card-hint">選擇要收哪些聲音，以及使用的裝置。會議通常需要同時收本機與遠端聲音。</p>
-                </div>
-                <div className="bc-card-body">
-                  <div className="va-choice-stack">
-                    {[
-                      { key: 'dual', title: '雙來源', sub: '麥克風 + 系統音訊 · 推薦', icon: 'dual' },
-                      { key: 'system-audio', title: '只收系統音訊', sub: '僅對方聲音', icon: 'waveform' },
-                      { key: 'microphone', title: '只收麥克風', sub: '僅本機聲音', icon: 'mic' },
-                    ].map((opt) => (
-                      <button
-                        key={opt.key}
-                        type="button"
-                        className={draft.meetingSourceMode === opt.key ? 'va-choice-card active' : 'va-choice-card'}
-                        onClick={() => setDraft({ ...draft, meetingSourceMode: opt.key as AppSettings['meetingSourceMode'] })}
-                      >
-                        <span className={draft.meetingSourceMode === opt.key ? 'va-choice-icon active' : 'va-choice-icon'}>
-                          <AppGlyph name={opt.icon as AppGlyphName} />
-                        </span>
-                        <div className="va-choice-copy">
-                          <strong>{opt.title}</strong>
-                          <span>{opt.sub}</span>
-                        </div>
-                        <span className={draft.meetingSourceMode === opt.key ? 'va-choice-check active' : 'va-choice-check'} aria-hidden="true">✓</span>
-                      </button>
-                    ))}
-                  </div>
-                  <div className="va-divider" />
-                  <div className="va-row">
-                    <div className="va-row-copy"><strong>麥克風</strong></div>
-                    <select value={draft.meetingMicDeviceId} onChange={(event) => setDraft({ ...draft, meetingMicDeviceId: event.target.value })}>
-                      {inputDevices.map((device) => (
-                        <option key={device.id} value={device.id}>{device.label}</option>
-                      ))}
-                    </select>
-                  </div>
-                  <div className="va-divider" />
-                  <div className="va-row">
-                    <div className="va-row-copy"><strong>系統音訊</strong></div>
-                    <select
-                      value={draft.meetingSystemAudioDeviceId}
-                      onChange={(event) => {
-                        const value = event.target.value;
-                        setDraft({ ...draft, meetingSystemAudioDeviceId: value });
-                        if (value === '__screencapturekit__') {
-                          window.app.checkScreenRecordingPermission().then(setScreenRecordingPermission).catch(() => {});
-                        }
-                      }}
-                    >
-                      <option value="__screencapturekit__">系統音訊（免切換）</option>
-                      <option value="">停用</option>
-                      {loopbackDevices.map((device) => (
-                        <option key={device.id} value={device.id}>{device.label}</option>
-                      ))}
-                    </select>
-                  </div>
-                  {draft.meetingSystemAudioDeviceId === '__screencapturekit__' && screenRecordingPermission !== null && !screenRecordingPermission.granted ? (
-                    <div className="bc-inline-permission">
-                      <div className="bc-inline-permission-copy">
-                        <strong className="hotkey-permission-missing">螢幕錄製未授權</strong>
-                        <p className="model-hint">請從左側「系統權限」完成授權。</p>
-                      </div>
-                    </div>
-                  ) : null}
-                </div>
-              </article>
-
-              <article className="va-card va-card-bodyless">
-                <div className="bc-card-header">
                   <h3 className="bc-card-title">發言者標籤</h3>
                   <p className="bc-card-hint">為每段發言標示來源。</p>
                 </div>
@@ -2434,14 +2531,7 @@ function SettingsView({
                       <strong>辨識發言者</strong>
                       <p>在字幕與紀錄標出「我方」與「遠端」；同一來源裡的其他人會自動編號，會議中點會議字幕卡片上的名牌就能替每個人改名。</p>
                     </div>
-                    <label className="toggle-row subtitle-toggle-row">
-                      <input
-                        type="checkbox"
-                        checked={draft.meetingSpeakerLabelsEnabled}
-                        onChange={(event) => setDraft({ ...draft, meetingSpeakerLabelsEnabled: event.target.checked })}
-                      />
-                      <span className="sr-only">辨識發言者標籤</span>
-                    </label>
+                    <Switch label="辨識發言者標籤" checked={draft.meetingSpeakerLabelsEnabled} onChange={(checked) => setDraft({ ...draft, meetingSpeakerLabelsEnabled: checked })} />
                   </div>
                   <div className="va-divider" />
                   <div className="va-row">
@@ -2456,14 +2546,7 @@ function SettingsView({
                         </button>
                       ) : null}
                     </div>
-                    <label className="toggle-row subtitle-toggle-row">
-                      <input
-                        type="checkbox"
-                        checked={draft.meetingDiarizationEnabled}
-                        onChange={(event) => setDraft({ ...draft, meetingDiarizationEnabled: event.target.checked })}
-                      />
-                      <span className="sr-only">區分不同的人</span>
-                    </label>
+                    <Switch label="區分不同的人" checked={draft.meetingDiarizationEnabled} onChange={(checked) => setDraft({ ...draft, meetingDiarizationEnabled: checked })} />
                   </div>
                   {draft.meetingDiarizationEnabled ? (
                     <>
@@ -2527,77 +2610,7 @@ function SettingsView({
               <div className="va-meeting-settings-column">
               <article className="va-card va-card-bodyless">
                 <div className="bc-card-header">
-                  <h3 className="bc-card-title">語言與辨識</h3>
-                  <p className="bc-card-hint">設定說話的語言、辨識引擎，以及專有名詞的修正。</p>
-                </div>
-                <div className="bc-card-body">
-                  <div className="va-row">
-                    <div className="va-row-copy"><strong>來源語言</strong></div>
-                    <select
-                      value={draft.meetingSourceLang}
-                      onChange={(event) => {
-                        const lang = event.target.value;
-                        setDraft({
-                          ...draft,
-                          meetingSourceLang: lang,
-                          meetingSttModel: resolveSttModelForSourceLang(lang, draft.meetingSttModel),
-                        });
-                      }}
-                    >
-                      <option value="auto">自動偵測</option>
-                      <option value="en">English</option>
-                      <option value="zh-TW">繁體中文</option>
-                      <option value="ja">日本語</option>
-                      <option value="ko">韓國語</option>
-                    </select>
-                  </div>
-                  <div className="va-divider" />
-                  <div className="va-row">
-                    <div className="va-row-copy">
-                      <strong>語音辨識引擎</strong>
-                      {draft.meetingSttModel === 'sensevoice' ? <p>SenseVoice 適合多人交替說話情境。</p> : null}
-                      {draft.meetingSttModel === 'breeze-asr-25' ? <p>Breeze 會在偵測到說話停頓後辨識該段，適合台灣中文與中英混說；不提供連續 partial 字幕。</p> : null}
-                    </div>
-                    <select
-                      value={draft.meetingSttModel}
-                      onChange={(event) => {
-                        const nextModel = event.target.value;
-                        setDraft({
-                          ...draft,
-                          meetingSttModel: nextModel,
-                          meetingTranslateModel: draft.meetingTranslateModel,
-                        });
-                      }}
-                      disabled={isMeetingStreaming}
-                    >
-                      {meetingAsrOptions.map((option) => (
-                        <option key={option.key} value={option.key} disabled={option.disabled}>{option.label}（{option.note}）</option>
-                      ))}
-                    </select>
-                  </div>
-                  <div className="va-divider" />
-                  <div className="va-row">
-                    <div className="va-row-copy">
-                      <strong>會議逐字稿套用個人詞庫</strong>
-                      <p>{draft.dictationDictionaryEnabled
-                        ? '用語音輸入的個人詞庫修正會議中的專有名詞；下次開始會議時生效。'
-                        : '個人詞庫目前在語音輸入設定中關閉，開啟後才會套用。'}</p>
-                    </div>
-                    <label className="toggle-row subtitle-toggle-row">
-                      <input
-                        type="checkbox"
-                        checked={draft.meetingApplyDictionary}
-                        onChange={(event) => setDraft({ ...draft, meetingApplyDictionary: event.target.checked })}
-                      />
-                      <span className="sr-only">會議逐字稿套用個人詞庫</span>
-                    </label>
-                  </div>
-                </div>
-              </article>
-
-              <article className="va-card va-card-bodyless">
-                <div className="bc-card-header">
-                  <h3 className="bc-card-title">即時字幕與翻譯</h3>
+                  <h3 className="bc-card-title">即時字幕顯示</h3>
                   <p className="bc-card-hint">會議進行時浮動字幕視窗與紀錄顯示的內容。</p>
                 </div>
                 <div className="bc-card-body">
@@ -2606,56 +2619,16 @@ function SettingsView({
                       <strong>會議開始時顯示字幕視窗</strong>
                       <p>會議進行中可隨時在會議字幕卡片顯示或隱藏；關閉字幕視窗不會中斷會議，結束會議時字幕視窗會自動關閉並清空。</p>
                     </div>
-                    <label className="toggle-row subtitle-toggle-row">
-                      <input
-                        type="checkbox"
-                        checked={draft.meetingOverlayEnabled}
-                        onChange={(event) => setDraft({ ...draft, meetingOverlayEnabled: event.target.checked })}
-                      />
-                      <span className="sr-only">會議開始時顯示字幕視窗</span>
-                    </label>
+                    <Switch label="會議開始時顯示字幕視窗" checked={draft.meetingOverlayEnabled} onChange={(checked) => setDraft({ ...draft, meetingOverlayEnabled: checked })} />
                   </div>
                   <div className="va-divider" />
                   <div className="va-row">
                     <div className="va-row-copy">
-                      <strong>啟用翻譯</strong>
-                      <p>字幕與紀錄會附上譯文。</p>
-                    </div>
-                    <label className="toggle-row subtitle-toggle-row">
-                      <input
-                        type="checkbox"
-                        checked={meetingTranslationOn}
-                        onChange={(event) => setDraft({
-                          ...draft,
-                          meetingTranslateModel: event.target.checked
-                            ? 'apple-translation'
-                            : 'disabled',
-                        })}
-                      />
-                      <span className="sr-only">啟用翻譯</span>
-                    </label>
-                  </div>
-                  <div className="va-divider" />
-                  <div className="va-row">
-                    <div className="va-row-copy"><strong>目標語言</strong></div>
-                    <select
-                      value={draft.meetingTargetLang}
-                      onChange={(event) => setDraft({ ...draft, meetingTargetLang: event.target.value })}
-                      disabled={!meetingTranslationOn}
-                    >
-                      <option value="zh-TW">繁體中文</option>
-                      <option value="en">English</option>
-                      <option value="ja">日本語</option>
-                      <option value="ko">韓國語</option>
-                    </select>
-                  </div>
-                  <div className="va-divider" />
-                  <div className="va-row">
-                    <div className="va-row-copy">
-                      <strong>即時字幕顯示</strong>
+                      <strong>顯示內容</strong>
                       <p>浮動字幕視窗每一行顯示的內容；只顯示譯文時，翻譯還沒回來的行先顯示原文。</p>
                     </div>
                     <select
+                      aria-label="顯示內容"
                       value={draft.meetingOverlayContent}
                       onChange={(event) => setDraft({ ...draft, meetingOverlayContent: event.target.value === 'translation-only' ? 'translation-only' : 'both' })}
                       disabled={!meetingTranslationOn}
@@ -2669,20 +2642,39 @@ function SettingsView({
 
               <article className="va-card va-card-bodyless">
                 <div className="bc-card-header">
+                  <h3 className="bc-card-title">逐字稿整理</h3>
+                  <p className="bc-card-hint">背景摘要與專有名詞的修正。</p>
+                </div>
+                <div className="bc-card-body">
+                  <div className="va-row">
+                    <div className="va-row-copy">
+                      <strong>邊錄邊整理</strong>
+                      <p>會議進行中先在背景摘要已結束的段落（Apple 智慧，每分鐘最多一段），會後「完整會議記錄」更快出來。</p>
+                    </div>
+                    <Switch label="邊錄邊整理" checked={draft.meetingLiveNotes} onChange={(checked) => setDraft({ ...draft, meetingLiveNotes: checked })} />
+                  </div>
+                  <div className="va-divider" />
+                  <div className="va-row">
+                    <div className="va-row-copy">
+                      <strong>會議逐字稿套用個人詞庫</strong>
+                      <p>{draft.dictationDictionaryEnabled
+                        ? '用語音輸入的個人詞庫修正會議中的專有名詞；下次開始會議時生效。'
+                        : '個人詞庫目前在語音輸入設定中關閉，開啟後才會套用。'}</p>
+                    </div>
+                    <Switch label="會議逐字稿套用個人詞庫" checked={draft.meetingApplyDictionary} onChange={(checked) => setDraft({ ...draft, meetingApplyDictionary: checked })} />
+                  </div>
+                </div>
+              </article>
+
+              <article className="va-card va-card-bodyless">
+                <div className="bc-card-header">
                   <h3 className="bc-card-title">儲存</h3>
                   <p className="bc-card-hint">決定是否保存逐字稿與錄音。</p>
                 </div>
                 <div className="bc-card-body">
                   <div className="va-row">
                     <div className="va-row-copy"><strong>儲存會議逐字稿與錄音</strong></div>
-                    <label className="toggle-row subtitle-toggle-row">
-                      <input
-                        type="checkbox"
-                        checked={draft.meetingSaveTranscript}
-                        onChange={(event) => setDraft({ ...draft, meetingSaveTranscript: event.target.checked })}
-                      />
-                      <span className="sr-only">儲存會議逐字稿與錄音</span>
-                    </label>
+                    <Switch label="儲存會議逐字稿與錄音" checked={draft.meetingSaveTranscript} onChange={(checked) => setDraft({ ...draft, meetingSaveTranscript: checked })} />
                   </div>
                   {draft.meetingSaveTranscript ? (
                     <>
@@ -2703,6 +2695,7 @@ function SettingsView({
                   ) : null}
                 </div>
               </article>
+
               </div>
             </div>
           </div>
@@ -2710,6 +2703,7 @@ function SettingsView({
 
         {activeSettingsTab === 'models' && (
         <div className="va-models-stack">
+          <ModelComparison />
           <article className="va-card va-card-feature">
             <div className="bc-card-header">
               <h3 className="bc-card-title">模型管理</h3>
@@ -2722,22 +2716,30 @@ function SettingsView({
                     <div className="model-card-head">
                       <span className={`model-card-icon model-card-icon-${entry.ready ? 'ready' : 'idle'}`} aria-hidden="true">◫</span>
                       <div className="model-card-copy">
-                        <h4>{entry.label}</h4>
+                        <div className="model-card-title">
+                          <h4>{entry.label}</h4>
+                          <DefaultTags engine={entry.key} />
+                        </div>
                         <p>{entry.description}</p>
                       </div>
                       <span className={`model-badge ${entry.ready ? 'model-badge-ready' : ''}`}>
                         {entry.ready ? '已就緒' : entry.runtimeAvailable ? '未下載' : '此版本未內建'}
                       </span>
                     </div>
-                    <div className="model-card-meta">
-                      <span>格式: {entry.format}</span>
-                      <span>大小: {entry.sizeLabel}</span>
+                    <div>
+                      {engineMetrics(entry.key) ? <EngineFacts engine={entry.key} /> : null}
+                      {'sizeLabel' in entry ? (
+                        <div className="model-card-meta">
+                          <span>格式: {entry.format}</span>
+                          <span>大小: {entry.sizeLabel}</span>
+                        </div>
+                      ) : null}
                     </div>
                     <div className="model-card-actions">
                       {entry.ready ? (
-                        <button className="secondary" disabled={isDownloading} onClick={() => window.app.deleteModel(entry.key)}>刪除</button>
+                        <button className="bc-btn bc-btn--danger-outline" type="button" disabled={isDownloading} onClick={() => window.app.deleteModel(entry.key)}>刪除</button>
                       ) : (
-                        <button disabled={isDownloading || !entry.runtimeAvailable} onClick={() => window.app.downloadModel(entry.key)}>下載</button>
+                        <button className="bc-btn bc-btn--primary" type="button" disabled={isDownloading || !entry.runtimeAvailable} onClick={() => window.app.downloadModel(entry.key)}>下載</button>
                       )}
                     </div>
                   </article>
@@ -2757,6 +2759,19 @@ function SettingsView({
               {downloadError ? <p className="error-text">下載失敗: {downloadError}</p> : null}
             </div>
           </article>
+
+          <RetiredModelsCard
+            models={retiredModels}
+            disabled={isDownloading}
+            confirming={confirmingCleanup}
+            error={cleanupError}
+            onConfirmingChange={(next) => { setConfirmingCleanup(next); setCleanupError(null); }}
+            onDelete={async () => {
+              const { status, error } = await runRetiredCleanup(window.app);
+              if (status) setLocalModelStatus(status);
+              setCleanupError(error);
+            }}
+          />
 
           <article className="va-card va-card-bodyless">
             <div className="bc-card-header">
@@ -2788,38 +2803,42 @@ function SettingsView({
           <span className="va-footer-spark" aria-hidden="true">✦</span>
           <span role="status">{saveStatus === 'pending' ? '設定等待儲存…' : saveStatus === 'saving' ? '設定儲存中…' : saveStatus === 'error' ? '設定儲存失敗' : '偏好設定已保存'}{activeSettingsTab === 'subtitle' || activeSettingsTab === 'meeting' ? '；收音與辨識設定於下次開始生效' : ''}</span>
           {dictationAutosaveError && <span className="error-text" role="alert">{dictationAutosaveError}</span>}
-          {saveStatus === 'error' && <button className="button-secondary" onClick={() => { void savePreferences().catch(() => {}); }}>重試保存</button>}
+          {saveStatus === 'error' && <button className="bc-btn" type="button" onClick={() => { void savePreferences().catch(() => {}); }}>重試保存</button>}
         </div>
         <div className="va-footer-actions">
         {activeSettingsTab === 'permissions' ? (
           <div className="setup-footer-actions" ref={setPermissionActionsTarget} />
         ) : activeSettingsTab === 'subtitle' ? (
           <>
-            <button className="button-secondary button-session-action" disabled={!isSubtitleStreaming} onClick={() => window.app.stopSession()}>
-              停止
-            </button>
-            <button
-              className="button-primary button-session-action"
-              disabled={!modelsReady || isSubtitleStreaming}
-              onClick={async () => {
-                setSubtitleActionError(null);
-                try {
-                  const nextSettings = { ...draft };
-                  await savePreferences();
-                  await window.app.startSession(buildSessionConfig(nextSettings));
-                } catch (error) {
-                  setSubtitleActionError(error instanceof Error ? error.message : 'Failed to start subtitle session');
-                }
-              }}
-            >
-              {!modelsReady ? '需要下載模型' : '開始字幕'}
-            </button>
+            {isSubtitleStreaming ? (
+              <button className="bc-btn bc-btn--danger" type="button" onClick={() => window.app.stopSession()}>
+                停止字幕
+              </button>
+            ) : (
+              <button
+                className="bc-btn bc-btn--primary"
+                type="button"
+                disabled={!modelsReady}
+                onClick={async () => {
+                  setSubtitleActionError(null);
+                  try {
+                    const nextSettings = { ...draft };
+                    await savePreferences();
+                    await window.app.startSession(buildSessionConfig(nextSettings));
+                  } catch (error) {
+                    setSubtitleActionError(error instanceof Error ? error.message : 'Failed to start subtitle session');
+                  }
+                }}
+              >
+                {!modelsReady ? '需要下載模型' : '開始字幕'}
+              </button>
+            )}
             {subtitleActionError && <p className="error-text">{subtitleActionError}</p>}
           </>
         ) : activeSettingsTab === 'models' ? (
           <>
             <button
-              className="button-primary"
+              className="bc-btn bc-btn--primary"
               disabled={isDownloading}
               onClick={() => window.app.downloadModels()}
             >
@@ -2947,11 +2966,11 @@ export function App() {
   }
 
   if (bootError) {
-    return <main className="settings-shell loading">{bootError}</main>;
+    return <main className="va-boot">{bootError}</main>;
   }
 
   if (!settings) {
-    return <main className="settings-shell loading">Loading…</main>;
+    return <main className="va-boot">Loading…</main>;
   }
 
   if (overlayRoute) {

@@ -1,12 +1,13 @@
 import { app } from 'electron';
-import { createReadStream, createWriteStream, existsSync, lstatSync, mkdirSync, renameSync, rmSync, symlinkSync } from 'node:fs';
+import { createReadStream, createWriteStream, existsSync, lstatSync, mkdirSync, readdirSync, renameSync, rmSync, symlinkSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import https from 'node:https';
 import http from 'node:http';
-import { getSidecarCommand, getSpawnCwd } from './paths.js';
+import { PRUNED_ENGINES } from './pruned-engines.js';
+import type { ModelStatus, RetiredModel } from './types.js';
 
 const SENSEVOICE_MODEL_DIR = 'sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17';
 const SENSEVOICE_ARCHIVE_URL =
@@ -14,35 +15,26 @@ const SENSEVOICE_ARCHIVE_URL =
 const VAD_MODEL_FILE = 'silero_vad.onnx';
 const VAD_MODEL_URL =
   'https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx';
-const BREEZE_ASR_MODEL_ID = 'Kenji8000/Breeze-ASR-25-mlx';
-const BREEZE_ASR_MODEL_REVISION = '56b8508317e7766d904d1f0b8cc612687dfa39a4';
-const BREEZE_ASR_RUNTIME_MARKER = 'breeze-asr-runtime.enabled';
 const TRANSCRIBE_RUNTIME_MARKER = 'transcribe-runtime.enabled';
-const QWEN3_ASR_MODEL_FILE = 'Qwen3-ASR-0.6B-Q4_K_M.gguf';
 const BREEZE_GGUF_MODEL_FILE = 'Breeze-ASR-25-Q4_K_M.gguf';
 const BREEZE_GGUF_MODEL_URL = 'https://huggingface.co/handy-computer/Breeze-ASR-25-gguf/resolve/main/Breeze-ASR-25-Q4_K_M.gguf';
-const QWEN3_ASR_MODEL_URL = 'https://huggingface.co/handy-computer/Qwen3-ASR-0.6B-gguf/resolve/main/Qwen3-ASR-0.6B-Q4_K_M.gguf';
+/** What the two removed engines left on disk (see pruned-engines.ts). Nothing here is deleted without the user asking. */
+const RETIRED_MODEL_DIR_FILES = ['Qwen3-ASR-0.6B-Q4_K_M.gguf', 'Qwen3-ASR-0.6B-Q4_K_M.gguf.tmp'];
+const RETIRED_HUB_REPO = 'models--Kenji8000--Breeze-ASR-25-mlx';
+/** TEA-ASR 1.1 (MIT; Qwen3-ASR base under Apache-2.0) in a third-party transcribe.cpp conversion: revision and hash pin the
+ *  exact file that was benchmarked. */
+const TEA_ASR_MODEL_FILE = 'TEA-ASR-1.1-Q6_K.gguf';
+const TEA_ASR_MODEL_URL = 'https://huggingface.co/mukiwu/TEA-ASR-1.1-transcribe-gguf/resolve/83f5b0668c4718db9f16e43940c83bef7e61df61/TEA-ASR-1.1-Q6_K.gguf';
+const TEA_ASR_MODEL_SHA256 = '2417fa52d49f852bfc11704190e10ddb681c343a661a3a3d1bb213876c780b68';
 /** 3D-Speaker CAM++ zh/en (Apache-2.0 upstream) as converted for sherpa-onnx; the hash pins the exact file that was benchmarked. */
 export const SPEAKER_MODEL_FILE = '3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx';
 const SPEAKER_MODEL_URL = 'https://huggingface.co/csukuangfj/speaker-embedding-models/resolve/main/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx';
 const SPEAKER_MODEL_SHA256 = 'aa3cfc16963a10586a9393f5035d6d6b57e98d358b347f80c2a30bf4f00ceba2';
 
-export interface ModelStatus {
-  sensevoice: boolean;
-  breezeAsr: boolean;
-  breezeAsrRuntime: boolean;
-  qwen3Asr: boolean;
-  qwen3AsrRuntime: boolean;
-  breezeGguf: boolean;
-  breezeGgufRuntime: boolean;
-  vad: boolean;
-  speakerEmbedding: boolean;
-  ffmpeg: boolean;
-  ready: boolean;
-}
+export type { ModelStatus, RetiredModel } from './types.js';
 
 export interface ModelDownloadProgress {
-  stage: 'sensevoice' | 'breeze-asr-25' | 'qwen3-asr' | 'breeze-gguf' | 'vad' | 'speaker' | 'extracting';
+  stage: 'sensevoice' | 'breeze-gguf' | 'tea-asr' | 'vad' | 'speaker' | 'extracting';
   percent: number;
   downloadedMB: number;
   totalMB: number;
@@ -56,16 +48,39 @@ export function sha256File(path: string): Promise<string> {
   });
 }
 
+/** Bytes a path takes, without following links (a Hugging Face snapshot links to the blobs beside it). */
+function bytesOnDisk(path: string): number {
+  try {
+    const stat = lstatSync(path);
+    if (stat.isDirectory()) return readdirSync(path).reduce((sum, name) => sum + bytesOnDisk(join(path, name)), 0);
+    return stat.isFile() ? stat.size : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/** A download that receives nothing for this long is given up, so the model can be requested again. */
+const DOWNLOAD_IDLE_TIMEOUT_MS = 60_000;
+
 export class ModelDownloader extends EventEmitter {
   private pythonDir: string;
   private huggingFaceHome: string;
   private aborted = false;
+  /** Ends each transfer under way; see abort(). */
+  private readonly cancels = new Set<() => void>();
+  /** Models being fetched: a second request would write the same temporary file. */
+  private readonly inFlight = new Set<string>();
 
   /**
    * @param modelDir - Directory where models are stored.
    *   In dev: projectRoot/python. In production: userData/models.
    */
-  constructor(modelDir: string, huggingFaceHome: string) {
+  constructor(
+    modelDir: string,
+    huggingFaceHome: string,
+    private readonly httpGet?: typeof https.get,
+    private readonly idleTimeoutMs = DOWNLOAD_IDLE_TIMEOUT_MS,
+  ) {
     super();
     this.pythonDir = modelDir;
     this.huggingFaceHome = huggingFaceHome;
@@ -74,13 +89,11 @@ export class ModelDownloader extends EventEmitter {
 
   checkStatus(): ModelStatus {
     const sensevoice = existsSync(join(this.pythonDir, SENSEVOICE_MODEL_DIR, 'model.int8.onnx'));
-    const breezeAsrRuntime = this.checkBreezeAsrRuntimeReady();
-    const breezeAsr = breezeAsrRuntime && this.checkBreezeAsrModelReady();
     // Packaged builds carry the transcribe.cpp runtime next to the sidecar and mark it; development builds use the venv.
-    const qwen3AsrRuntime = this.checkTranscribeRuntimeReady();
-    const qwen3Asr = qwen3AsrRuntime && existsSync(join(this.pythonDir, QWEN3_ASR_MODEL_FILE));
-    const breezeGgufRuntime = qwen3AsrRuntime;
+    const breezeGgufRuntime = this.checkTranscribeRuntimeReady();
     const breezeGguf = breezeGgufRuntime && existsSync(join(this.pythonDir, BREEZE_GGUF_MODEL_FILE));
+    const teaAsrRuntime = breezeGgufRuntime;
+    const teaAsr = teaAsrRuntime && existsSync(join(this.pythonDir, TEA_ASR_MODEL_FILE));
     const vad = existsSync(join(this.pythonDir, VAD_MODEL_FILE));
     const speakerEmbedding = existsSync(join(this.pythonDir, SPEAKER_MODEL_FILE));
     let ffmpeg = false;
@@ -92,43 +105,49 @@ export class ModelDownloader extends EventEmitter {
     }
     return {
       sensevoice,
-      breezeAsr,
-      breezeAsrRuntime,
-      qwen3AsrRuntime,
-      qwen3Asr,
       breezeGgufRuntime,
       breezeGguf,
+      teaAsrRuntime,
+      teaAsr,
       vad,
       speakerEmbedding,
       ffmpeg,
       ready: sensevoice && vad,
+      retired: this.retiredModels(),
     };
   }
 
+  /** Every HTTP transfer under way fails with a cancellation error and leaves no temporary file. A pip install and an
+   *  archive extraction are not interrupted. */
   abort() {
     this.aborted = true;
+    for (const cancel of [...this.cancels]) cancel();
   }
 
-  private static readonly MODEL_MAP: Record<string, { dir?: string; file?: string; url?: string; stage: 'sensevoice' | 'breeze-asr-25' | 'qwen3-asr' | 'breeze-gguf' | 'vad' | 'speaker'; isArchive: boolean; packageName?: string; isBreezeAsr?: boolean; sha256?: string }> = {
+  private static readonly MODEL_MAP: Record<string, { dir?: string; file?: string; url?: string; stage: 'sensevoice' | 'breeze-gguf' | 'tea-asr' | 'vad' | 'speaker'; isArchive: boolean; packageName?: string; sha256?: string }> = {
     sensevoice: { dir: SENSEVOICE_MODEL_DIR, url: SENSEVOICE_ARCHIVE_URL, stage: 'sensevoice', isArchive: true },
-    'breeze-asr-25': { stage: 'breeze-asr-25', isArchive: false, isBreezeAsr: true },
-    'qwen3-asr': { file: QWEN3_ASR_MODEL_FILE, url: QWEN3_ASR_MODEL_URL, stage: 'qwen3-asr', isArchive: false, packageName: 'transcribe-cpp' },
     'breeze-gguf': { file: BREEZE_GGUF_MODEL_FILE, url: BREEZE_GGUF_MODEL_URL, stage: 'breeze-gguf', isArchive: false, packageName: 'transcribe-cpp' },
+    'tea-asr': { file: TEA_ASR_MODEL_FILE, url: TEA_ASR_MODEL_URL, stage: 'tea-asr', isArchive: false, packageName: 'transcribe-cpp', sha256: TEA_ASR_MODEL_SHA256 },
     vad: { file: VAD_MODEL_FILE, url: VAD_MODEL_URL, stage: 'vad', isArchive: false },
     speaker: { file: SPEAKER_MODEL_FILE, url: SPEAKER_MODEL_URL, stage: 'speaker', isArchive: false, sha256: SPEAKER_MODEL_SHA256 },
   };
 
   async downloadOne(modelKey: string): Promise<void> {
+    if (this.inFlight.has(modelKey)) return;
+    this.inFlight.add(modelKey);
+    try {
+      await this.fetchModel(modelKey);
+    } finally {
+      this.inFlight.delete(modelKey);
+    }
+  }
+
+  private async fetchModel(modelKey: string): Promise<void> {
     this.aborted = false;
     const entry = ModelDownloader.MODEL_MAP[modelKey];
     if (!entry) throw new Error(`Unknown model: ${modelKey}`);
 
-    if (entry.isBreezeAsr) {
-      if (!this.checkBreezeAsrRuntimeReady()) {
-        throw new Error('此版本未包含 Breeze ASR runtime；請使用 BICAPTION_INCLUDE_BREEZE_ASR=1 建立專用版本。');
-      }
-      await this.prepareBreezeAsrModel();
-    } else if (entry.isArchive) {
+    if (entry.isArchive) {
       const archiveName = `${modelKey}.tar.bz2`;
       const archivePath = join(this.pythonDir, archiveName);
       await this.downloadFile(entry.url!, archivePath, entry.stage);
@@ -137,19 +156,12 @@ export class ModelDownloader extends EventEmitter {
       await this.extractTarBz2(archivePath, this.pythonDir);
       try { rmSync(archivePath); } catch {}
     } else {
-      if ((entry.stage === 'qwen3-asr' || entry.stage === 'breeze-gguf') && entry.packageName && !app.isPackaged && !this.checkPythonPackage(entry.packageName)) {
+      if ((entry.stage === 'breeze-gguf' || entry.stage === 'tea-asr') && entry.packageName && !app.isPackaged && !this.checkPythonPackage(entry.packageName)) {
         await this.installPythonPackage(entry.packageName, entry.stage);
         if (this.aborted) return;
       }
       const target = join(this.pythonDir, entry.file!);
-      await this.downloadFile(entry.url!, target, entry.stage);
-      if (entry.sha256 && !this.aborted && existsSync(target)) {
-        const actual = await sha256File(target);
-        if (actual !== entry.sha256) {
-          rmSync(target, { force: true });
-          throw new Error(`下載的 ${entry.stage} 模型檔案校驗失敗（SHA-256 不符），已刪除，請重試。`);
-        }
-      }
+      await this.downloadFile(entry.url!, target, entry.stage, entry.sha256);
     }
 
     if (!this.aborted) {
@@ -161,31 +173,31 @@ export class ModelDownloader extends EventEmitter {
     const entry = ModelDownloader.MODEL_MAP[modelKey];
     if (!entry) return;
 
-    if (entry.isBreezeAsr) {
-      const repoDir = this.getHuggingFaceRepoDir(BREEZE_ASR_MODEL_ID);
-      if (existsSync(repoDir)) {
+    // Partial downloads left by a quit or a crash. SenseVoice is also fetched by downloadAll under its own key.
+    for (const name of [entry.file, entry.isArchive ? `${modelKey}.tar.bz2` : undefined]) {
+      if (!name) continue;
+      for (const leftover of entry.isArchive ? [name, `${name}.tmp`] : [`${name}.tmp`]) {
         try {
-          rmSync(repoDir, { recursive: true, force: true });
+          rmSync(join(this.pythonDir, leftover), { force: true });
         } catch (error) {
-          console.error(`Failed to delete Breeze ASR model cache: ${error}`);
+          console.error(`Failed to delete partial download ${leftover}: ${error}`);
         }
       }
-    } else {
-      const dirPath = entry.dir ? join(this.pythonDir, entry.dir) : null;
-      const filePath = entry.file ? join(this.pythonDir, entry.file) : null;
-      
-      if (dirPath && existsSync(dirPath)) {
-        try {
-          rmSync(dirPath, { recursive: true, force: true });
-        } catch (error) {
-          console.error(`Failed to delete model directory ${dirPath}: ${error}`);
-        }
-      } else if (filePath && existsSync(filePath)) {
-        try {
-          rmSync(filePath, { force: true });
-        } catch (error) {
-          console.error(`Failed to delete model file ${filePath}: ${error}`);
-        }
+    }
+    const dirPath = entry.dir ? join(this.pythonDir, entry.dir) : null;
+    const filePath = entry.file ? join(this.pythonDir, entry.file) : null;
+    
+    if (dirPath && existsSync(dirPath)) {
+      try {
+        rmSync(dirPath, { recursive: true, force: true });
+      } catch (error) {
+        console.error(`Failed to delete model directory ${dirPath}: ${error}`);
+      }
+    } else if (filePath && existsSync(filePath)) {
+      try {
+        rmSync(filePath, { force: true });
+      } catch (error) {
+        console.error(`Failed to delete model file ${filePath}: ${error}`);
       }
     }
 
@@ -193,6 +205,17 @@ export class ModelDownloader extends EventEmitter {
   }
 
   async downloadAll(): Promise<void> {
+    const keys = ['vad', 'sensevoice'];
+    if (keys.some((key) => this.inFlight.has(key))) return;
+    keys.forEach((key) => this.inFlight.add(key));
+    try {
+      await this.fetchRequiredModels();
+    } finally {
+      keys.forEach((key) => this.inFlight.delete(key));
+    }
+  }
+
+  private async fetchRequiredModels(): Promise<void> {
     this.aborted = false;
     const status = this.checkStatus();
 
@@ -222,34 +245,99 @@ export class ModelDownloader extends EventEmitter {
     this.emit('progress', progress);
   }
 
-  private downloadFile(url: string, dest: string, stage: ModelDownloadProgress['stage']): Promise<void> {
+  /** Writes to `dest.tmp` and renames only a complete file that matches `sha256` (when given), so `dest` never holds an
+   *  unverified download. */
+  private downloadFile(url: string, dest: string, stage: ModelDownloadProgress['stage'], sha256?: string): Promise<void> {
     return new Promise((resolve, reject) => {
       const tmpDest = dest + '.tmp';
+      // One stalled connection would otherwise hold the in-flight mark until the app restarts.
+      let settled = false;
+      let idleTimer: NodeJS.Timeout | undefined;
+      let request: any;
+      let response: any;
+      let file: ReturnType<typeof createWriteStream> | undefined;
+      const stopTimer = () => clearTimeout(idleTimer);
+      const settle = () => {
+        settled = true;
+        stopTimer();
+        this.cancels.delete(cancel);
+      };
+      const cancel = () => {
+        fail(new Error(`已取消下載 ${stage} 模型。`));
+        response?.destroy?.();
+        request?.destroy?.();
+      };
+      this.cancels.add(cancel);
+      const fail = (error: Error) => {
+        if (settled) return;
+        settle();
+        const cleanUp = () => {
+          try { rmSync(tmpDest, { force: true }); } catch {}
+          reject(error);
+        };
+        // A stream still opening would create the temporary file after it was removed.
+        if (file && !file.closed) {
+          file.once('close', cleanUp);
+          file.destroy();
+        } else {
+          cleanUp();
+        }
+      };
+      const restartTimer = () => {
+        stopTimer();
+        idleTimer = setTimeout(() => {
+          fail(new Error(`下載 ${stage} 模型逾時：${Math.round(this.idleTimeoutMs / 1000)} 秒沒有收到任何資料，請重試。`));
+          response?.destroy?.();
+          request?.destroy?.();
+        }, this.idleTimeoutMs);
+      };
+      const finish = async () => {
+        if (sha256) {
+          const actual = await sha256File(tmpDest);
+          if (actual !== sha256) {
+            throw new Error(`下載的 ${stage} 模型檔案校驗失敗（SHA-256 不符），已刪除，請重試。`);
+          }
+        }
+        if (settled) return; // cancelled while hashing
+        renameSync(tmpDest, dest);
+        settle();
+        resolve();
+      };
       const doRequest = (requestUrl: string) => {
-        const mod = requestUrl.startsWith('https') ? https : http;
-        mod.get(requestUrl, (res: any) => {
+        const get = this.httpGet ?? (requestUrl.startsWith('https') ? https : http).get;
+        restartTimer();
+        request = get(requestUrl, (res: any) => {
+          if (settled) {
+            res.destroy?.();
+            return;
+          }
+          response = res;
+          restartTimer();
           if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
             doRequest(res.headers.location);
             return;
           }
           if (res.statusCode !== 200) {
-            reject(new Error(`HTTP ${res.statusCode} downloading ${stage}`));
+            fail(new Error(`HTTP ${res.statusCode} downloading ${stage}`));
             return;
           }
 
           const totalBytes = parseInt(res.headers['content-length'] || '0', 10);
           let downloadedBytes = 0;
-          const file = createWriteStream(tmpDest);
+          const output = createWriteStream(tmpDest);
+          file = output;
+          // A full disk or an unwritable folder ends this download instead of crashing the main process.
+          const writeFailed = (error: Error) => {
+            res.destroy();
+            fail(new Error(`無法寫入 ${stage} 模型檔案：${error.message}`));
+          };
+          output.on('error', writeFailed);
 
           res.on('data', (chunk: Buffer) => {
-            if (this.aborted) {
-              res.destroy();
-              file.close();
-              try { rmSync(tmpDest); } catch {}
-              return;
-            }
+            if (settled) return;
+            restartTimer();
             downloadedBytes += chunk.length;
-            file.write(chunk);
+            output.write(chunk);
             this.emitProgress({
               stage,
               percent: totalBytes > 0 ? Math.round((downloadedBytes / totalBytes) * 100) : 0,
@@ -259,20 +347,19 @@ export class ModelDownloader extends EventEmitter {
           });
 
           res.on('end', () => {
-            file.end(() => {
-              if (!this.aborted) {
-                renameSync(tmpDest, dest);
+            if (settled) return;
+            stopTimer(); // hashing a large model takes a while and receives nothing
+            output.end((error?: Error | null) => {
+              if (error) {
+                writeFailed(error);
+                return;
               }
-              resolve();
+              finish().catch(fail);
             });
           });
 
-          res.on('error', (err: Error) => {
-            file.close();
-            try { rmSync(tmpDest); } catch {}
-            reject(err);
-          });
-        }).on('error', reject);
+          res.on('error', fail);
+        }).on('error', fail);
       };
       doRequest(url);
     });
@@ -305,7 +392,7 @@ export class ModelDownloader extends EventEmitter {
     }
   }
 
-  private installPythonPackage(packageName: string, stage: 'qwen3-asr' | 'breeze-gguf'): Promise<void> {
+  private installPythonPackage(packageName: string, stage: 'breeze-gguf' | 'tea-asr'): Promise<void> {
     if (app.isPackaged) {
       this.emitProgress({ stage, percent: 100, downloadedMB: 0, totalMB: 0 });
       return Promise.resolve();
@@ -358,8 +445,28 @@ export class ModelDownloader extends EventEmitter {
     }
   }
 
-  private getHuggingFaceRepoDir(modelId: string): string {
-    return join(this.huggingFaceHome, 'hub', `models--${modelId.replace(/\//g, '--')}`);
+  /** The files of each removed engine that are still on disk. Only these paths are ever touched. The managed hub can be
+   *  a symlink to ~/.cache/huggingface/hub, so the Breeze repo may be one other tools use as well; the confirmation
+   *  says so. */
+  private retiredPaths(): { key: keyof typeof PRUNED_ENGINES; paths: string[] }[] {
+    return [
+      { key: 'breeze-asr-25', paths: [join(this.huggingFaceHome, 'hub', RETIRED_HUB_REPO)] },
+      { key: 'qwen3-asr', paths: RETIRED_MODEL_DIR_FILES.map((name) => join(this.pythonDir, name)) },
+    ];
+  }
+
+  private retiredModels(): RetiredModel[] {
+    return this.retiredPaths()
+      .map(({ key, paths }) => ({ key, name: PRUNED_ENGINES[key], bytes: paths.reduce((sum, path) => sum + bytesOnDisk(path), 0) }))
+      .filter((model) => model.bytes > 0);
+  }
+
+  deleteRetiredModels(): void {
+    for (const { paths } of this.retiredPaths()) {
+      // A path that is itself a symlink is removed as a link; a symlinked parent folder is followed.
+      for (const path of paths) rmSync(path, { recursive: true, force: true });
+    }
+    this.emit('done', this.checkStatus());
   }
 
   private checkTranscribeRuntimeReady(): boolean {
@@ -368,59 +475,6 @@ export class ModelDownloader extends EventEmitter {
     }
     return Boolean(process.resourcesPath)
       && existsSync(join(process.resourcesPath, 'sidecar', TRANSCRIBE_RUNTIME_MARKER));
-  }
-
-  private checkBreezeAsrRuntimeReady(): boolean {
-    if (!app.isPackaged) {
-      return this.checkPythonPackage('mlx-whisper');
-    }
-    return Boolean(process.resourcesPath)
-      && existsSync(join(process.resourcesPath, 'sidecar', BREEZE_ASR_RUNTIME_MARKER));
-  }
-
-  private checkBreezeAsrModelReady(): boolean {
-    return existsSync(join(
-      this.getHuggingFaceRepoDir(BREEZE_ASR_MODEL_ID),
-      'snapshots',
-      BREEZE_ASR_MODEL_REVISION,
-      'config.json',
-    ));
-  }
-
-  private prepareBreezeAsrModel(): Promise<void> {
-    return new Promise((resolve, reject) => {
-      this.emitProgress({ stage: 'breeze-asr-25', percent: 1, downloadedMB: 0, totalMB: 0 });
-      const command = app.isPackaged ? getSidecarCommand().command : this.getPythonCommand();
-      const args = app.isPackaged
-        ? [...getSidecarCommand().args, '--breeze-asr-download']
-        : [
-            '-c',
-            'from huggingface_hub import snapshot_download; import sys; snapshot_download(repo_id=sys.argv[1], revision=sys.argv[2])',
-            BREEZE_ASR_MODEL_ID,
-            BREEZE_ASR_MODEL_REVISION,
-          ];
-      const child = spawn(command, args, {
-        cwd: app.isPackaged ? getSpawnCwd() : process.cwd(),
-        env: {
-          ...process.env,
-          HF_HOME: this.huggingFaceHome,
-          HUGGINGFACE_HUB_CACHE: join(this.huggingFaceHome, 'hub'),
-        },
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
-      const onProgress = () => this.emitProgress({ stage: 'breeze-asr-25', percent: 50, downloadedMB: 0, totalMB: 0 });
-      child.stdout.on('data', onProgress);
-      child.stderr.on('data', onProgress);
-      child.on('exit', (code) => {
-        if (code === 0 && this.checkBreezeAsrModelReady()) {
-          this.emitProgress({ stage: 'breeze-asr-25', percent: 100, downloadedMB: 0, totalMB: 0 });
-          resolve();
-        } else {
-          reject(new Error('Breeze ASR 25 下載或版本驗證失敗。'));
-        }
-      });
-      child.on('error', reject);
-    });
   }
 
 }

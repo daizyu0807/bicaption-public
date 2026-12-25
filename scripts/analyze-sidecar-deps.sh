@@ -126,7 +126,6 @@ names = [
     "pyarrow",
     "datasets",
     "pillow",
-    "mlx-whisper",
     "moonshine-voice",
 ]
 
@@ -163,7 +162,7 @@ du -sh "$PROJECT_ROOT/python/dist-slim/bicaption-sidecar" 2>/dev/null || true
 
 section "Existing Slim Artifact Risk Markers"
 if [ -d "$PROJECT_ROOT/python/dist-slim/bicaption-sidecar/_internal" ]; then
-  for marker in cv2 pandas pyarrow datasets PIL torch scipy numba llvmlite mlx_lm transformers mlx_whisper moonshine_voice; do
+  for marker in cv2 pandas pyarrow datasets PIL torch scipy numba llvmlite mlx_lm transformers moonshine_voice; do
     if [ -e "$PROJECT_ROOT/python/dist-slim/bicaption-sidecar/_internal/$marker" ]; then
       echo "present $marker"
     else

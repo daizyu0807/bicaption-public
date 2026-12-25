@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
-const css = readFileSync(new URL('../src/styles.css', import.meta.url), 'utf8');
+const css = readFileSync(new URL('../src/settings.css', import.meta.url), 'utf8');
 const app = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
 const card = readFileSync(new URL('../src/MeetingTranscriptCard.tsx', import.meta.url), 'utf8');
 
@@ -20,9 +20,9 @@ test('every button role defines the same interaction states', () => {
 
 test('buttons, menus and the search box share one height', () => {
   const height = (selector: string) => new RegExp(`${selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} \\{[^}]*?height: (\\d+)px;`).exec(css)?.[1];
-  assert.equal(height('.bc-btn.bc-btn'), '38');
-  assert.equal(height('select.bc-select.bc-select'), '38');
-  assert.equal(height('input.bc-input.bc-input'), '38');
+  assert.equal(height('.bc-btn.bc-btn'), '34');
+  assert.equal(height('select.bc-select.bc-select'), '34');
+  assert.equal(height('input.bc-input.bc-input'), '34');
 });
 
 test('the meeting tab no longer mixes the older button classes', () => {
@@ -48,8 +48,8 @@ test('the meeting tab lays out transcript and insights full width, then two sett
   const title = (name: string) => tab.indexOf(`<h3 className="bc-card-title">${name}</h3>`);
   const [left, right] = tab.split('va-meeting-settings-column">').slice(1);
   assert.ok(left && right, 'two settings columns');
-  for (const name of ['收音來源', '發言者標籤']) assert.ok(left.includes(`>${name}<`) && !right.includes(`>${name}<`), `${name} in the left column`);
-  for (const name of ['語言與辨識', '即時字幕與翻譯', '儲存']) assert.ok(right.includes(`>${name}<`) && !left.includes(`>${name}<`), `${name} in the right column`);
+  for (const name of ['發言者標籤']) assert.ok(left.includes(`>${name}<`) && !right.includes(`>${name}<`), `${name} in the left column`);
+  for (const name of ['即時字幕顯示', '逐字稿整理', '儲存']) assert.ok(right.includes(`>${name}<`) && !left.includes(`>${name}<`), `${name} in the right column`);
   // Transcript card, then the insights card, both before the settings columns.
   assert.ok(tab.indexOf('MeetingTranscriptCard') < title('會議洞察') && title('會議洞察') < tab.indexOf('va-meeting-settings-columns'));
   assert.match(css, /\.va-meeting-insights-card \{\s*grid-column: 1 \/ -1;/);

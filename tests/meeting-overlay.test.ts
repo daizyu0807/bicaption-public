@@ -77,3 +77,11 @@ test('by default the whole history is kept for scrolling back, up to the cap', (
   assert.equal(capped.length, MEETING_HISTORY_ROWS);
   assert.equal(capped[capped.length - 1].sourceText, `line ${MEETING_HISTORY_ROWS + 20}`);
 });
+
+test('two live sources are both shown as dimmed partial rows, in the order given', () => {
+  const rows = buildMeetingOverlayRows([entry('seg-1', '好的', '')], [
+    { id: 'p2', source: 'microphone', sourceText: 'ok sure', startedAtMs: 20, isFinal: false },
+    { id: 'p1', source: 'system', sourceText: '接下來我們討論', startedAtMs: 10, isFinal: false },
+  ], { content: 'both', translationEnabled: false, speakerLabelFor: label });
+  assert.deepEqual(rows.map((row) => [row.partial, row.sourceText]), [[false, '好的'], [true, 'ok sure'], [true, '接下來我們討論']]);
+});

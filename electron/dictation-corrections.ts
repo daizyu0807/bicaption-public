@@ -16,6 +16,8 @@ export interface StoredCorrection extends CorrectionPair {
   firstAtMs: number;
   lastAtMs: number;
   promoted: boolean;
+  /** Reached the threshold but the user has not confirmed it yet; nothing is written to the dictionary until they do. */
+  pending?: boolean;
 }
 
 interface Token {
@@ -147,7 +149,14 @@ export function recordCorrectionPairs(filePath: string, pairs: CorrectionPair[],
 export function markPromoted(filePath: string, pair: CorrectionPair) {
   const stored = readStore(filePath);
   const existing = stored.find((item) => sameKey(item, pair));
-  if (existing) existing.promoted = true;
+  if (existing) { existing.promoted = true; existing.pending = false; }
+  writeStore(filePath, stored);
+}
+
+function markPending(filePath: string, pair: CorrectionPair) {
+  const stored = readStore(filePath);
+  const existing = stored.find((item) => sameKey(item, pair));
+  if (existing && !existing.promoted) existing.pending = true;
   writeStore(filePath, stored);
 }
 
@@ -193,17 +202,18 @@ export function removeDictionaryRule(dictionaryText: string, pair: CorrectionPai
 
 export interface SubmissionResult {
   pairs: CorrectionPair[];
-  promoted: CorrectionPair[];
+  /** Reached the threshold and are waiting for the user to confirm; the dictionary is untouched. */
+  ready: CorrectionPair[];
   skipped: Array<CorrectionPair & { reason: 'duplicate' | 'conflict' }>;
-  dictionaryText: string;
 }
 
 const pairKey = (pair: CorrectionPair) => `${pair.wrong.toLowerCase()}\u0000${pair.right}`;
 
 /**
- * One saved edit of a dictated sentence: count the corrections it contains and turn the ones that reached the threshold
- * into dictionary rules. `previousCorrectedText` is the edit saved earlier for the same sentence, so saving again
- * (or refining the edit) never counts the same correction twice.
+ * One saved edit of a dictated sentence: count the corrections it contains and flag the ones that reached the threshold
+ * as ready for confirmation. Nothing becomes a dictionary rule until `confirmCorrection` is called, because a rule
+ * silently rewrites every later dictation. `previousCorrectedText` is the edit saved earlier for the same sentence, so
+ * saving again (or refining the edit) never counts the same correction twice.
  */
 export function submitCorrection(options: {
   correctionsPath: string;
@@ -215,18 +225,24 @@ export function submitCorrection(options: {
 }): SubmissionResult {
   const counted = new Set((options.previousCorrectedText ? extractCorrectionPairs(options.finalText, options.previousCorrectedText) : []).map(pairKey));
   const pairs = extractCorrectionPairs(options.finalText, options.correctedText).filter((pair) => !counted.has(pairKey(pair)));
-  const result: SubmissionResult = { pairs, promoted: [], skipped: [], dictionaryText: options.dictionaryText };
+  const result: SubmissionResult = { pairs, ready: [], skipped: [] };
   if (!pairs.length) return result;
   const { reached } = recordCorrectionPairs(options.correctionsPath, pairs, options.nowMs);
   for (const item of reached) {
-    const rule = addDictionaryRule(result.dictionaryText, item);
+    const rule = addDictionaryRule(options.dictionaryText, item);
     if (rule.added) {
-      result.dictionaryText = rule.text;
-      markPromoted(options.correctionsPath, item);
-      result.promoted.push({ wrong: item.wrong, right: item.right });
+      markPending(options.correctionsPath, item);
+      result.ready.push({ wrong: item.wrong, right: item.right });
     } else {
       result.skipped.push({ wrong: item.wrong, right: item.right, reason: rule.reason });
     }
   }
   return result;
+}
+
+/** The user accepted a pending correction: write the rule (unless the dictionary changed meanwhile) and mark it applied. */
+export function confirmCorrection(options: { correctionsPath: string; pair: CorrectionPair; dictionaryText: string }): AddRuleResult {
+  const rule = addDictionaryRule(options.dictionaryText, options.pair);
+  if (rule.added) markPromoted(options.correctionsPath, options.pair);
+  return rule;
 }

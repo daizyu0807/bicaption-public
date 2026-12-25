@@ -66,3 +66,11 @@ python/apple-translation
 
 # model files fetched into the dev model directory
 python/*.gguf
+
+# Built helpers and local data
+GlobalHotkeyHelper.app/
+python/global-hotkey
+python/apple-translation
+python/*.gguf
+.debug/
+.cache/

@@ -8,7 +8,7 @@ export const INSIGHTS_WINDOW_CHARS = 2000;
 /** Whole-meeting runs make at most this many window calls plus one merge call. */
 export const INSIGHTS_MAX_WINDOWS = 4;
 
-function errorMessage(reason: string | undefined) {
+export function errorMessage(reason: string | undefined) {
   return reason === 'timeout' ? 'Apple 智慧產生洞察逾時，請重試。'
     : reason === 'not_enabled' ? '請先在系統設定啟用 Apple Intelligence。'
     : reason === 'model_not_ready' ? 'Apple 模型尚未就緒，請稍後再試。'
@@ -104,7 +104,7 @@ export function splitTranscriptWindows(text: string, size = INSIGHTS_WINDOW_CHAR
   return [...picked].sort((left, right) => left - right).map(index => windows[index]);
 }
 
-function resolveLanguage(targetLang: unknown) {
+export function resolveLanguage(targetLang: unknown) {
   const candidate = typeof targetLang === 'string' ? targetLang.trim() : '';
   return /^[a-z0-9-]{1,20}$/i.test(candidate) && candidate !== 'auto' ? candidate : 'zh-TW';
 }

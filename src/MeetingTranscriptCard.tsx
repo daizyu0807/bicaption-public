@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { AppSettings } from '../electron/types.js';
 import { formatMeetingTimestamp, filterMeetingTurns, getMeetingSpeakerLabel, meetingAvatarText } from './meeting-format.js';
+import { Switch } from './Switch.js';
 import { buildMeetingOverlayRows, MEETING_HISTORY_ROWS } from './meeting-overlay.js';
 import type { MeetingExportFormat } from './meeting-export.js';
 import type { MeetingCaptionRecord } from './meeting-state.js';
@@ -12,7 +13,8 @@ interface MeetingTranscriptCardProps {
   settings: MeetingLabelSettings;
   entries: MeetingCaptionRecord[];
   turns: MeetingTurnRecord[];
-  partial: MeetingCaptionRecord | null;
+  /** Live words not yet saved, one per source that is talking. */
+  partials: MeetingCaptionRecord[];
   translationOn: boolean;
   sessionState: string;
   /** The meeting is open (listening or paused). */
@@ -75,7 +77,7 @@ function useFollowLatest(visible: boolean, follow: boolean, changeKey: unknown) 
 }
 
 export function MeetingTranscriptCard({
-  settings, entries, turns, partial, translationOn, sessionState, isStreaming, isPaused = false, hasTranscript,
+  settings, entries, turns, partials, translationOn, sessionState, isStreaming, isPaused = false, hasTranscript,
   actionPending, actionError, sessionError, onCopy, onExport, onClear, onRenameSpeaker, overlayShown, onToggleOverlay, jumpRequest,
 }: MeetingTranscriptCardProps) {
   const [view, setView] = useState<MeetingCardView>('live');
@@ -108,12 +110,12 @@ export function MeetingTranscriptCard({
       ? getMeetingSpeakerLabel(settings, record.speakerKind, record.source, record.speakerLabel, record.speakerId)
       : ''
   );
-  const liveRows = useMemo(() => buildMeetingOverlayRows(entries, partial, {
+  const liveRows = useMemo(() => buildMeetingOverlayRows(entries, partials, {
     content: 'both',
     translationEnabled: translationOn,
     speakerLabelFor,
     maxRows: MEETING_HISTORY_ROWS,
-  }), [entries, partial, translationOn, settings.meetingMicrophoneLabel, settings.meetingSystemLabel, settings.meetingSpeakerLabelsEnabled]);
+  }), [entries, partials, translationOn, settings.meetingMicrophoneLabel, settings.meetingSystemLabel, settings.meetingSpeakerLabelsEnabled]);
   const visibleTurns = useMemo(
     () => filterMeetingTurns(turns, query, (turn) => speakerLabelFor(turn)),
     [turns, query, settings.meetingMicrophoneLabel, settings.meetingSystemLabel, settings.meetingSpeakerLabelsEnabled],
@@ -140,7 +142,7 @@ export function MeetingTranscriptCard({
 
   // Both views follow the newest line until the reader scrolls up to read earlier ones; "回到最新" brings it back.
   const live = useFollowLatest(view === 'live', true, liveRows);
-  const log = useFollowLatest(view === 'log', !isSearching, [entries, partial, turns, isSearching]);
+  const log = useFollowLatest(view === 'log', !isSearching, [entries, partials, turns, isSearching]);
 
   const statusText = isPaused
     ? '收音已停止，會議仍開著；按「繼續收音」再聽'
@@ -175,7 +177,7 @@ export function MeetingTranscriptCard({
             />
             {translationOn ? (
               <label className="va-meeting-translation-toggle">
-                <input type="checkbox" checked={showTranslation} onChange={(event) => setShowTranslation(event.target.checked)} />
+                <Switch checked={showTranslation} onChange={setShowTranslation} />
                 <span>顯示譯文</span>
               </label>
             ) : null}
@@ -245,7 +247,7 @@ export function MeetingTranscriptCard({
 
       <div className="va-meeting-follow-wrap" hidden={view !== 'log'}>
       <div className="va-meeting-thread" ref={log.ref} hidden={view !== 'log'}>
-        {turns.length === 0 && !partial ? (
+        {turns.length === 0 && partials.length === 0 ? (
           <p className="va-meeting-empty">開始會議字幕後，這裡會顯示每位講者的逐字稿與翻譯。</p>
         ) : (
           <>
@@ -283,8 +285,8 @@ export function MeetingTranscriptCard({
                 </article>
               );
             })}
-            {partial && !isSearching ? (
-              <article className="va-meeting-turn va-meeting-turn-partial">
+            {!isSearching ? partials.map((partial) => (
+              <article key={`partial-${partial.source ?? ''}`} className="va-meeting-turn va-meeting-turn-partial">
                 {settings.meetingSpeakerLabelsEnabled ? (
                   <span className={partial.source === 'system' ? 'va-meeting-avatar va-meeting-avatar-remote' : 'va-meeting-avatar va-meeting-avatar-local'}>
                     {meetingAvatarText(speakerLabelFor(partial))}
@@ -300,7 +302,7 @@ export function MeetingTranscriptCard({
                   </div>
                 </div>
               </article>
-            ) : null}
+            )) : null}
           </>
         )}
       </div>

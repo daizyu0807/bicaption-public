@@ -36,8 +36,8 @@ run_login() {
       claude auth login
       ;;
     gemini)
-      echo "Gemini CLI 互動登入：會使用 Google OAuth；headless 腳本會自動加上 GOOGLE_GENAI_USE_GCA=true。"
-      gemini
+      echo "gemini reviewer 走 Antigravity CLI：在開啟的 agy 內完成登入後離開。"
+      agy
       ;;
   esac
 }

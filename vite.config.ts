@@ -6,7 +6,8 @@ export default defineConfig({
   base: './',
   build: {
     outDir: 'dist/renderer',
-    emptyOutDir: false,
+    // Electron's tsc output lives in dist/electron, so only the renderer's own folder is emptied.
+    emptyOutDir: true,
   },
   server: {
     host: '127.0.0.1',

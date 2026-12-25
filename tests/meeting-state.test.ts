@@ -123,3 +123,35 @@ test('the end-of-meeting regrouping replaces speakers and turns, and keeps the t
   // Another session's relabel is ignored.
   assert.equal(reduceMeetingEvent(state, { type: 'meeting_speakers_relabeled', mode: 'meeting', sessionId: 'other', entries: [] }), state);
 });
+
+import { currentPartials } from '../src/meeting-state.js';
+
+const liveStart = () => reduceMeetingEvent(initialMeetingViewState, { type: 'session_state', mode: 'meeting', sessionId: 'p1', state: 'connecting' } as never);
+const live = (source: 'microphone' | 'system', sourceText: string, startedAtMs: number) => ({ type: 'partial_caption', mode: 'meeting', sessionId: 'p1', segmentId: `${source}-seg`, sourceText, startedAtMs, updatedAtMs: startedAtMs + 50, source }) as never;
+const saved = (source: 'microphone' | 'system', text: string) => ({ type: 'meeting_caption', mode: 'meeting', sessionId: 'p1', segmentId: `${source}-f1`, turnId: 't1', speakerId: source, speakerLabel: '遠端', speakerKind: 'remote-default', speakerProfileId: '', speakerMatchConfidence: 0, source, sourceLang: 'zh', targetLang: '', text, translatedText: '', tsStartMs: 900, tsEndMs: 2000 }) as never;
+
+test('live words of two sources live side by side and one does not replace the other', () => {
+  let state = reduceMeetingEvent(liveStart(), live('system', '今天我們討論報表', 1000));
+  state = reduceMeetingEvent(state, live('microphone', 'ok sure', 1100));
+  state = reduceMeetingEvent(state, live('system', '今天我們討論報表更新', 1200));
+  assert.deepEqual(currentPartials(state).map((item) => [item.source, item.sourceText]), [['system', '今天我們討論報表更新'], ['microphone', 'ok sure']]);
+});
+
+test('a saved line clears the live words of its own source only', () => {
+  let state = reduceMeetingEvent(liveStart(), live('system', '今天我們討論報表', 1000));
+  state = reduceMeetingEvent(state, live('microphone', 'ok sure', 1100));
+  state = reduceMeetingEvent(state, saved('microphone', 'OK sure'));
+  assert.deepEqual(currentPartials(state).map((item) => item.source), ['system']);
+});
+
+test('words that never became a saved line are kept when the meeting stops', () => {
+  let state = reduceMeetingEvent(liveStart(), live('system', '最後一句沒說完', 1000));
+  state = reduceMeetingEvent(state, { type: 'session_state', mode: 'meeting', sessionId: 'p1', state: 'stopped' } as never);
+  assert.equal(state.entries.some((entry) => entry.sourceText === '最後一句沒說完'), true);
+  assert.deepEqual(currentPartials(state), []);
+});
+
+test('a partial without a source still works as before (one recognizer)', () => {
+  const state = reduceMeetingEvent(liveStart(), { type: 'partial_caption', mode: 'meeting', sessionId: 'p1', segmentId: 'a', sourceText: 'hello', startedAtMs: 1, updatedAtMs: 2 } as never);
+  assert.deepEqual(currentPartials(state).map((item) => item.sourceText), ['hello']);
+});

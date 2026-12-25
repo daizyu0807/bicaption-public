@@ -12,7 +12,7 @@ test('dictation records the paste target before the overlay is shown, without de
 
   const body = match[1];
   const snapshotIndex = body.indexOf('getFrontmostFocusSnapshotWithRetry()');
-  const transitionIndex = body.indexOf('await runSessionTransition');
+  const transitionIndex = body.indexOf('await runAfterSessionTransitions');
 
   assert.notEqual(snapshotIndex, -1, 'paste target should be captured when dictation starts');
   assert.ok(snapshotIndex < transitionIndex, 'the snapshot starts before the session, and runs concurrently with it');

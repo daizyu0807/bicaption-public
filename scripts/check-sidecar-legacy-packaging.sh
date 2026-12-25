@@ -29,20 +29,15 @@ check_absent \
 
 check_absent \
   "legacy MLX Whisper product path" \
-  "whisper-mlx|MLX_WHISPER_MODEL|MlxWhisper" \
+  "whisper-mlx|MLX_WHISPER_MODEL|MlxWhisper|mlx_whisper|mlx-whisper" \
   python/requirements.txt \
   python/requirements-sidecar-*.txt \
   scripts/build-sidecar.sh \
   scripts/build-sidecar-slim.sh
-
-if ! rg -q '^mlx-whisper==0\.4\.3$' python/requirements-sidecar-breeze-asr.txt; then
-  echo "[legacy-packaging] ERROR: Breeze ASR runtime must pin mlx-whisper==0.4.3" >&2
-  exit 1
-fi
 
 check_absent \
   "local LLM in core sidecar requirements" \
   "mlx-lm|mlx-metal|^mlx==" \
   python/requirements-sidecar-core.txt
 
-echo "[legacy-packaging] OK: legacy STT is absent; Breeze runtime remains separately pinned and opt-in"
+echo "[legacy-packaging] OK: legacy STT and MLX Whisper are absent"

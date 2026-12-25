@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { deliverDictationOutput, type DictationOutputDeps } from '../electron/dictation-output.js';
@@ -105,6 +106,28 @@ test('main delivers each dictation session once and routes output through the sh
   const main = readFileSync(new URL('../electron/main.ts', import.meta.url), 'utf8');
   assert.match(main, /deliveredDictationFinalSessions\.has\(event\.sessionId\)/);
   assert.match(main, /const sessionIsStale = Boolean\(activeSessionId\) && event\.sessionId !== activeSessionId;/);
-  assert.match(main, /deliverDictationOutput\(\{[\s\S]*?\}, outputAction, outputText, \{ stale: sessionIsStale \}\)/);
+  assert.match(main, /deliverDictationOutput\(\{[\s\S]*?\}, outputAction, outputText, \{ stale: sessionIsStale, isCancelled \}\)/);
   assert.doesNotMatch(main, /tryPasteClipboard/);
+});
+
+test('the log records why a paste fell back, never the window titles shown to the user', async () => {
+  const titled = 'Window changed from 範例文件 to 範例郵件主旨, kept clipboard copy.';
+  const cases: Array<[Partial<DictationOutputDeps>, { stale?: boolean }, string]> = [
+    [{ checkPasteAllowed: async () => ({ ok: false, reason: 'target_changed' }) }, {}, 'target_changed'],
+    [{ sendPasteShortcut: async () => false }, {}, 'paste_failed'],
+    [{}, { stale: true }, 'stale_session'],
+  ];
+  for (const [overrides, options, reason] of cases) {
+    const lines: string[] = [];
+    const { deps } = setup({ ...overrides, describeFallback: async () => titled, trace: (line) => { lines.push(line); } });
+    const result = await deliverDictationOutput(deps, 'paste', 'hello', options);
+    assert.equal(result.detail, titled, 'the overlay still explains what happened');
+    assert.ok(lines.includes(`dictation output action=paste status=fallback reason=${reason}`), lines.join('\n'));
+    assert.doesNotMatch(lines.join('\n'), /範例|Window changed/);
+  }
+});
+
+test('main writes no second log line carrying the fallback detail', () => {
+  const main = readFileSync(new URL('../electron/main.ts', import.meta.url), 'utf8');
+  assert.doesNotMatch(main, /trace\w*\([^\n]*result\.detail/);
 });

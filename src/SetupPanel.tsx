@@ -101,7 +101,7 @@ export function SetupPanel({ source, target, translationEnabled, needsSpeech, st
           <div className="setup-permission-action">
             {permissions[key] === undefined ? <span className="setup-permission-status">檢查中</span>
               : permissions[key] ? <span className="setup-permission-status setup-ready"><span aria-hidden="true">✓</span>已允許</span>
-              : <button className="button-secondary" disabled={busy} title={`允許${permissionNames[key]}`} onClick={() => void request([key])}>允許</button>}
+              : <button className="bc-btn" disabled={busy} title={`允許${permissionNames[key]}`} onClick={() => void request([key])}>允許</button>}
           </div>
         </div>)}
       </div>
@@ -115,14 +115,14 @@ export function SetupPanel({ source, target, translationEnabled, needsSpeech, st
         <div className="setup-row">
           <span>{languageNames[source] ?? source} → {languageNames[target] ?? target}</span>
           {translation?.status === 'installed' ? <span className="setup-ready">已就緒</span> :
-            <button className="button-secondary" disabled={busy || translation?.status === 'unsupported'} onClick={() => void prepare()}>準備語言包</button>}
+            <button className="bc-btn" disabled={busy || translation?.status === 'unsupported'} onClick={() => void prepare()}>準備語言包</button>}
         </div>
         </div>
       </section>}
     {actionTarget && createPortal(<>
-        <button className="button-primary" disabled={busy || keys.every(key => permissions[key] === true) || keys.some(key => permissions[key] === undefined)} onClick={() => void request(keys)}>授予所有權限</button>
-        <button className="button-secondary" disabled={busy} onClick={() => void refresh().catch(() => setError('無法檢查，請重試。'))}>重新檢查</button>
-        {restartNeeded && <button className="button-secondary" disabled={busy} onClick={() => window.app.relaunchApp()}>重新開啟</button>}
+        <button className="bc-btn bc-btn--primary" disabled={busy || keys.every(key => permissions[key] === true) || keys.some(key => permissions[key] === undefined)} onClick={() => void request(keys)}>授予所有權限</button>
+        <button className="bc-btn" disabled={busy} onClick={() => void refresh().catch(() => setError('無法檢查，請重試。'))}>重新檢查</button>
+        {restartNeeded && <button className="bc-btn" disabled={busy} onClick={() => window.app.relaunchApp()}>重新開啟</button>}
     </>, actionTarget)}
   </>;
 }

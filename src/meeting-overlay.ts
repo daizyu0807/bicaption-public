@@ -30,9 +30,10 @@ export const DEFAULT_MEETING_OVERLAY_ROWS = MEETING_HISTORY_ROWS;
 /** Turns the meeting transcript into the few most recent rows the floating overlay shows. */
 export function buildMeetingOverlayRows(
   entries: MeetingCaptionRecord[],
-  partial: MeetingCaptionRecord | null,
+  partialInput: MeetingCaptionRecord | MeetingCaptionRecord[] | null,
   options: MeetingOverlayOptions,
 ): MeetingOverlayRow[] {
+  const partials = (Array.isArray(partialInput) ? partialInput : partialInput ? [partialInput] : []).filter((item) => item.sourceText.trim());
   const turns = buildMeetingTurns(entries);
   const rows: MeetingOverlayRow[] = [];
   turns.forEach((turn) => {
@@ -55,15 +56,15 @@ export function buildMeetingOverlayRows(
     });
   });
   const lastRow = rows[rows.length - 1];
-  if (lastRow && options.translationEnabled && !lastRow.translatedText && !partial) {
+  if (lastRow && options.translationEnabled && !lastRow.translatedText && partials.length === 0) {
     lastRow.pendingTranslation = true;
   }
-  if (partial && partial.sourceText.trim()) {
-    const previous = turns[turns.length - 1];
-    const sameRun = Boolean(previous) && previous.source === partial.source
+  partials.forEach((partial, index) => {
+    const previous = index === 0 ? turns[turns.length - 1] : undefined;
+    const sameRun = previous !== undefined && previous.source === partial.source
       && options.speakerLabelFor(previous) === options.speakerLabelFor(partial);
     rows.push({
-      id: `partial-${partial.id}`,
+      id: `partial-${partial.source ?? ''}-${partial.id}`,
       source: partial.source,
       speakerLabel: options.speakerLabelFor(partial),
       showSpeaker: !sameRun,
@@ -73,6 +74,6 @@ export function buildMeetingOverlayRows(
       pendingTranslation: false,
       partial: true,
     });
-  }
+  });
   return rows.slice(-(options.maxRows ?? DEFAULT_MEETING_OVERLAY_ROWS));
 }

@@ -15,15 +15,15 @@ test('resolveSttModelForSourceLang keeps the user-picked engine for fixed langua
   assert.equal(resolveSttModelForSourceLang('ko', 'groq-whisper'), 'groq-whisper');
 });
 
-test('resolveSttModelForSourceLang only corrects the invalid auto + apple-stt combination', () => {
-  assert.equal(resolveSttModelForSourceLang('auto', 'apple-stt'), 'sensevoice');
+test('resolveSttModelForSourceLang keeps apple-stt with an automatic source language and only replaces retired engines', () => {
+  assert.equal(resolveSttModelForSourceLang('auto', 'apple-stt'), 'apple-stt');
   assert.equal(resolveSttModelForSourceLang('auto', 'sensevoice'), 'sensevoice');
   assert.equal(resolveSttModelForSourceLang('auto', 'gemini-live'), 'sensevoice');
   assert.equal(resolveSttModelForSourceLang('auto', 'groq-whisper'), 'groq-whisper');
 });
 
-test('sttModelSupportsAutoDetect flags apple-stt as locale-fixed', () => {
-  assert.equal(sttModelSupportsAutoDetect('apple-stt'), false);
+test('every engine can be chosen with an automatic source language (apple-stt listens in Traditional Chinese then)', () => {
+  assert.equal(sttModelSupportsAutoDetect('apple-stt'), true);
   assert.equal(sttModelSupportsAutoDetect('sensevoice'), true);
   assert.equal(sttModelSupportsAutoDetect('gemini-live'), true);
 });

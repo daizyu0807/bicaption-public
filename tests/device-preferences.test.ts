@@ -46,7 +46,7 @@ test('a chosen device that is gone, or is not an input, falls back to following 
 test('the settings screen offers the follow-system option first and new installs default to it', async () => {
   const { readFileSync } = await import('node:fs');
   const app = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
-  assert.match(app, /<option value=\{SYSTEM_DEFAULT_DEVICE_ID\}>跟隨系統預設輸入裝置<\/option>\s*\{inputDevices\.map/);
+  assert.match(app, /options: \[\{ value: SYSTEM_DEFAULT_DEVICE_ID, label: '跟隨系統預設輸入裝置' \}, \.\.\.microphoneOptions\]/);
   assert.match(app, /dictationDeviceId: resolveDictationDeviceId\(loadedSettings\.dictationDeviceId, loadedDevices\)/);
   const settings = readFileSync(new URL('../electron/settings.ts', import.meta.url), 'utf8');
   assert.match(settings, /dictationDeviceId: '__system_default__',/);

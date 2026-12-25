@@ -8,8 +8,8 @@ const downloader = read('electron/model-downloader.ts');
 const settings = read('electron/settings.ts');
 const types = read('electron/types.ts');
 
-test('Breeze GGUF is a selectable dictation-only engine that stays disabled until model and runtime exist', () => {
-  assert.match(app, /key: 'breeze-gguf', label: 'Breeze 台灣中文輕量版（實驗）'/);
+test('Breeze is a selectable dictation-only engine that stays disabled until model and runtime exist', () => {
+  assert.match(app, /\{ key: 'breeze-gguf' \},/);
   assert.match(app, /modelKey === 'breeze-gguf'\) && mode !== 'dictation'/, 'dictation only');
   assert.match(app, /option\.key === 'breeze-gguf' && !localModelStatus\?\.breezeGguf/);
   assert.match(app, /'breeze-gguf': status\?\.breezeGguf \?\? false,/);

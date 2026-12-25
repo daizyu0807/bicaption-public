@@ -6,7 +6,7 @@ const main = readFileSync(new URL('../electron/main.ts', import.meta.url), 'utf8
 const app = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
 
 test('a meeting session opens and closes the shared overlay window', () => {
-  assert.match(main, /event\.mode === 'meeting'\) \{[^}]*setOverlayVisible\(event\.state === 'streaming' \|\| event\.state === 'paused', 'meeting'\);/);
+  assert.match(main, /event\.mode === 'meeting' \|\| event\.mode === 'subtitle'\)\) \{[^}]*setOverlayVisible\(visible, event\.mode\)/);
   assert.match(main, /event\.mode === 'subtitle' \|\| event\.mode === 'meeting'\) && !event\.recoverable/);
 });
 
@@ -33,7 +33,7 @@ test('pause and resume travel from the window to the sidecar, and a paused meeti
   const main = readFileSync(new URL('../electron/main.ts', import.meta.url), 'utf8');
   assert.match(main, /ipcMain\.handle\('session:pause'/);
   assert.match(main, /ipcMain\.handle\('session:resume'/);
-  assert.match(main, /setOverlayVisible\(event\.state === 'streaming' \|\| event\.state === 'paused', 'meeting'\)/);
+  assert.match(main, /event\.mode === 'meeting' && event\.state === 'paused'/);
   assert.match(readFileSync(new URL('../electron/sidecar.ts', import.meta.url), 'utf8'), /pause_session[\s\S]*resume_session/);
   assert.match(readFileSync(new URL('../electron/preload.cjs', import.meta.url), 'utf8'), /pauseSession[\s\S]*resumeSession/);
   assert.match(readFileSync(new URL('../python/sidecar.py', import.meta.url), 'utf8'), /command == "pause_session"[\s\S]*command == "resume_session"/);

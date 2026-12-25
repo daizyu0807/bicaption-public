@@ -118,9 +118,16 @@ class SpeechEngine {
         let req = SFSpeechAudioBufferRecognitionRequest()
         req.shouldReportPartialResults = true
         if #available(macOS 13, *) {
-            req.addsPunctuation = false
+            req.addsPunctuation = recognitionAddsPunctuation
         }
-        req.taskHint = .dictation
+        // Tuning switches for diagnosing a language that returns nothing; the defaults are the previous behavior.
+        if requireOnDeviceRecognition { req.requiresOnDeviceRecognition = true }
+        switch recognitionTaskHint {
+        case "unspecified": req.taskHint = .unspecified
+        case "search": req.taskHint = .search
+        case "confirmation": req.taskHint = .confirmation
+        default: req.taskHint = .dictation
+        }
         if !contextualStrings.isEmpty {
             req.contextualStrings = contextualStrings
         }
@@ -151,7 +158,10 @@ class SpeechEngine {
                     self.lastPartialText = text
                     emitJSON(["type": "partial", "text": text])
                 }
-            } else if error != nil {
+            } else if let error = error {
+                // Without this the only sign of a failed recognition is silence; the caller keeps it as a debug trace.
+                let detail = error as NSError
+                emitJSON(["type": "debug", "message": "recognition error domain=\(detail.domain) code=\(detail.code)"])
                 if self.stopping {
                     self.finishStop()
                 } else if self.restarting {
@@ -535,6 +545,12 @@ if let idx = CommandLine.arguments.firstIndex(of: "--locale"),
 }
 
 // Parse --contextual-strings-json '["term", ...]' (optional vocabulary hints for dictation)
+let requireOnDeviceRecognition = CommandLine.arguments.contains("--on-device")
+let recognitionAddsPunctuation = CommandLine.arguments.contains("--punctuation")
+var recognitionTaskHint = "dictation"
+if let idx = CommandLine.arguments.firstIndex(of: "--task-hint"), idx + 1 < CommandLine.arguments.count {
+    recognitionTaskHint = CommandLine.arguments[idx + 1]
+}
 var contextualStrings: [String] = []
 if let idx = CommandLine.arguments.firstIndex(of: "--contextual-strings-json"),
    idx + 1 < CommandLine.arguments.count,

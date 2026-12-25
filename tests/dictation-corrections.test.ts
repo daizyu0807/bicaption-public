@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   addDictionaryRule,
+  confirmCorrection,
   extractCorrectionPairs,
   forgetCorrection,
   isEligiblePair,
@@ -112,13 +113,30 @@ test('removing a rule drops only the exact line', () => {
   assert.equal(removeDictionaryRule(text, { wrong: 'pump', right: 'prompt' }), 'Vercel <= vessel\nClaude <= Cloud || AI');
 });
 
-test('the same correction in two different sentences becomes a rule, and the rule is the exact line', () => {
+test('the same correction in two sentences waits for confirmation, and only confirming writes the rule', () => {
   withStore((file) => {
     const first = submitCorrection({ correctionsPath: file, finalText: '今天用 cloudflow 跑了一個', correctedText: '今天用 Claude Code 跑了一個', dictionaryText: 'Vercel <= vessel', nowMs: 1 });
-    assert.deepEqual([first.promoted.length, first.dictionaryText], [0, 'Vercel <= vessel']);
-    const second = submitCorrection({ correctionsPath: file, finalText: '我用 cloudflow 寫程式', correctedText: '我用 Claude Code 寫程式', dictionaryText: first.dictionaryText, nowMs: 2 });
-    assert.deepEqual(second.promoted, [{ wrong: 'cloudflow', right: 'Claude Code' }]);
-    assert.equal(second.dictionaryText, 'Vercel <= vessel\nClaude Code <= cloudflow');
+    assert.equal(first.ready.length, 0);
+    const second = submitCorrection({ correctionsPath: file, finalText: '我用 cloudflow 寫程式', correctedText: '我用 Claude Code 寫程式', dictionaryText: 'Vercel <= vessel', nowMs: 2 });
+    assert.deepEqual(second.ready, [{ wrong: 'cloudflow', right: 'Claude Code' }]);
+    assert.deepEqual(listCorrections(file).map((item) => [item.pending, item.promoted]), [[true, false]]);
+    const pair = { wrong: 'cloudflow', right: 'Claude Code' };
+    const rule = confirmCorrection({ correctionsPath: file, pair, dictionaryText: 'Vercel <= vessel' });
+    assert.deepEqual(rule, { text: 'Vercel <= vessel\nClaude Code <= cloudflow', added: true });
+    assert.deepEqual(listCorrections(file).map((item) => [item.pending, item.promoted]), [[false, true]]);
+  });
+});
+
+test('confirming does nothing when the dictionary already maps that spelling, and ignoring removes the pending item', () => {
+  withStore((file) => {
+    const edit = (finalText: string, correctedText: string, nowMs: number) =>
+      submitCorrection({ correctionsPath: file, finalText, correctedText, dictionaryText: '', nowMs });
+    edit('這個 pump 很好', '這個 prompt 很好', 1);
+    edit('那個 pump 不錯', '那個 prompt 不錯', 2);
+    const pair = { wrong: 'pump', right: 'prompt' };
+    const blocked = confirmCorrection({ correctionsPath: file, pair, dictionaryText: 'Pomp <= pump' });
+    assert.deepEqual([blocked.added, listCorrections(file)[0].promoted], [false, false]);
+    assert.deepEqual(forgetCorrection(file, pair), []);
   });
 });
 
@@ -128,9 +146,9 @@ test('saving the same edit again, or refining it, does not count the correction 
     const once = submitCorrection({ ...base, correctedText: '這個 prompt 的 token 太多', nowMs: 1 });
     assert.equal(once.pairs.length, 1);
     const again = submitCorrection({ ...base, correctedText: '這個 prompt 的 token 太多', previousCorrectedText: '這個 prompt 的 token 太多', nowMs: 2 });
-    assert.deepEqual([again.pairs.length, again.promoted.length], [0, 0]);
+    assert.deepEqual([again.pairs.length, again.ready.length], [0, 0]);
     const refined = submitCorrection({ ...base, correctedText: '這個 prompt 的 token 數太多', previousCorrectedText: '這個 prompt 的 token 太多', nowMs: 3 });
-    assert.deepEqual([refined.pairs.length, refined.promoted.length], [0, 0]);
+    assert.deepEqual([refined.pairs.length, refined.ready.length], [0, 0]);
     assert.equal(listCorrections(file)[0].count, 1);
   });
 });
@@ -143,6 +161,6 @@ test('a conflicting existing rule is reported, not overwritten', () => {
     edit('這個 pump 很好', '這個 prompt 很好', 1);
     const result = edit('那個 pump 不錯', '那個 prompt 不錯', 2);
     assert.deepEqual(result.skipped, [{ wrong: 'pump', right: 'prompt', reason: 'conflict' }]);
-    assert.equal(result.dictionaryText, dictionaryText);
+    assert.equal(result.ready.length, 0);
   });
 });

@@ -4,6 +4,9 @@ from __future__ import annotations
 import argparse
 import base64
 import dataclasses
+import collections
+import ctypes
+import functools
 import importlib
 import json
 import math
@@ -19,6 +22,8 @@ import threading
 import atexit
 import gc
 import time
+import traceback
+import types
 import uuid
 import urllib.error
 import urllib.request
@@ -32,6 +37,8 @@ import sounddevice as sd
 from opencc import OpenCC
 import sherpa_onnx
 from apple_helper_launch import launch_apple_helper
+from trace_log import append_trace, describe_error_body, private_text, private_texts, trace_content_enabled
+from zh_convert import convert_recognized, variant_partners
 
 SAMPLE_RATE = 16_000
 CHANNELS = 1
@@ -65,10 +72,6 @@ if getattr(sys, "frozen", False):
     LOCAL_LLM_REWRITE_BIN = os.path.join(sys._MEIPASS, "local-llm-rewrite.py")
 else:
     LOCAL_LLM_REWRITE_BIN = os.path.join(SCRIPT_DIR, "local-llm-rewrite.py")
-BREEZE_ASR_MODEL_ID = "Kenji8000/Breeze-ASR-25-mlx"
-BREEZE_ASR_MODEL_REVISION = "56b8508317e7766d904d1f0b8cc612687dfa39a4"
-BREEZE_ASR_TIMEOUT_SECONDS = max(10, int(os.environ.get("BICAPTION_BREEZE_ASR_TIMEOUT_SECONDS", "120")))
-BREEZE_ASR_MAX_AUDIO_SECONDS = max(5, int(os.environ.get("BICAPTION_BREEZE_ASR_MAX_AUDIO_SECONDS", "120")))
 DEFAULT_EMIT_CONTEXT = {
     "mode": "subtitle",
     "sessionId": "bootstrap",
@@ -95,15 +98,22 @@ FALLBACK_FFMPEG_DIRS = (
 METRICS_EMIT_INTERVAL_MS = 200
 
 
+def app_version() -> str:
+    """Electron passes the app's version; a sidecar run by hand from the source tree reads package.json."""
+    version = os.environ.get("BICAPTION_APP_VERSION", "").strip()
+    if version:
+        return version
+    try:
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "package.json"), encoding="utf-8") as handle:
+            return str(json.load(handle)["version"])
+    except (OSError, ValueError, KeyError):
+        return "unknown"
+
+
 def trace_debug(message: str) -> None:
     if not TRACE_PATH:
         return
-    try:
-        os.makedirs(os.path.dirname(TRACE_PATH), exist_ok=True)
-        with open(TRACE_PATH, "a", encoding="utf-8") as handle:
-            handle.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} [python-sidecar] {message}\n")
-    except OSError:
-        return
+    append_trace(TRACE_PATH, f"{time.strftime('%Y-%m-%dT%H:%M:%S')} [python-sidecar] {message}")
 
 
 DICTATION_AUDIO_DIR_ENV = "BICAPTION_SAVE_DICTATION_AUDIO_DIR"
@@ -148,6 +158,9 @@ def trace_dictation_debug(event_type: str, **payload: Any) -> None:
         "mode": _emit_context.get("mode", ""),
         **payload,
     }
+    if not trace_content_enabled():
+        for key in [name for name in record if name.endswith(("Text", "Preview"))]:
+            record[key.replace("Text", "Chars").replace("Preview", "Chars")] = len(record.pop(key))
     trace_debug("dictation_debug " + json.dumps(record, ensure_ascii=False, sort_keys=True))
 
 
@@ -450,15 +463,6 @@ def make_meeting_segment_id(source: str, segment_id: str) -> str:
     normalized_segment_id = normalize_text(segment_id) or "segment"
     return f"{normalized_source}:{normalized_segment_id}"
 
-
-
-def normalize_mlx_whisper_lang(source_lang: str) -> str | None:
-    normalized = source_lang.lower()
-    if normalized in {"", "auto"}:
-        return None
-    if normalized in {"zh-tw", "zh-hant"}:
-        return "zh"
-    return normalized
 
 
 def assess_speaker_audio(
@@ -970,9 +974,68 @@ def list_audio_devices() -> list[dict[str, Any]]:
 SYSTEM_DEFAULT_DEVICE_ID = "__system_default__"
 
 
+# PortAudio can deadlock inside CoreAudio while stopping a stream (PortAudio issue #1174: the IO thread and
+# AudioOutputUnitStop each wait for the other's lock). Nothing in this process can break it, so a stop that does not
+# return is left on its own thread, the recording already captured is still recognised, and the process then exits for
+# the app to start a fresh one. A healthy stop takes well under a second.
+AUDIO_CLOSE_TIMEOUT_SECONDS = 3.0
+AUDIO_HUNG_EXIT_CODE = 75
+AUDIO_HUNG = threading.Event()
+
+
+def close_stream(stream) -> None:
+    """Stops and closes a stream within a bounded time. Sets AUDIO_HUNG and gives up if the native call never returns."""
+    if AUDIO_HUNG.is_set():
+        return  # PortAudio is locked for good; touching it again would block the caller
+    errors: list[Exception] = []
+
+    def work() -> None:
+        try:
+            stream.stop()
+            stream.close()
+        except Exception as error:
+            errors.append(error)
+
+    worker = threading.Thread(target=work, name="close-audio-stream", daemon=True)
+    worker.start()
+    worker.join(AUDIO_CLOSE_TIMEOUT_SECONDS)
+    if worker.is_alive():
+        AUDIO_HUNG.set()
+        trace_debug(f"audio stream did not stop within {AUDIO_CLOSE_TIMEOUT_SECONDS:.0f}s; restarting after this command")
+    elif errors:
+        trace_debug(f"audio stream stop failed ({errors[0]})")
+
+
+def require_working_audio() -> None:
+    if AUDIO_HUNG.is_set():
+        raise RuntimeError("macOS 的音訊系統沒有回應，語音引擎正在重新啟動，請再試一次。")
+
+
+def system_default_input_id() -> int | None:
+    """The CoreAudio id of the current default input. PortAudio only sees a change after being re-initialised."""
+    class Address(ctypes.Structure):
+        _fields_ = [("selector", ctypes.c_uint32), ("scope", ctypes.c_uint32), ("element", ctypes.c_uint32)]
+
+    try:
+        core_audio = ctypes.CDLL("/System/Library/Frameworks/CoreAudio.framework/CoreAudio")
+        address = Address(int.from_bytes(b"dIn ", "big"), int.from_bytes(b"glob", "big"), 0)
+        device = ctypes.c_uint32(0)
+        size = ctypes.c_uint32(ctypes.sizeof(device))
+        status = core_audio.AudioObjectGetPropertyData(
+            ctypes.c_uint32(1), ctypes.byref(address), ctypes.c_uint32(0), None, ctypes.byref(size), ctypes.byref(device))
+        return device.value if status == 0 and device.value else None
+    except Exception as error:
+        trace_debug(f"default input lookup failed: {error}")
+        return None
+
+
 def refresh_audio_devices() -> None:
     """PortAudio snapshots the device list when it is first used, so a device connected (or a default changed) later is
     invisible until it is re-initialised. Only safe while no stream is open, i.e. at session start."""
+    # Terminating PortAudio closes every stream behind its owner's back, so the warm microphone is closed properly first.
+    WARM_MIC.stop()
+    if AUDIO_HUNG.is_set():
+        return
     try:
         sd._terminate()
         sd._initialize()
@@ -981,6 +1044,8 @@ def refresh_audio_devices() -> None:
 
 
 def resolve_system_default_device(require_input: bool) -> int | None:
+    if require_input and WARM_MIC.follows_default():
+        return WARM_MIC.device_index  # the open stream is already on the default input; leave it alone
     refresh_audio_devices()
     devices = sd.query_devices()
     channel_key = "max_input_channels" if require_input else "max_output_channels"
@@ -1103,6 +1168,7 @@ class SessionConfig:
     meeting_diarization_threshold: float = 0.6  # keep equal to MEETING_SPEAKER_THRESHOLD (defined further down)
     meeting_expected_speakers: int = 0  # 0 = not given; otherwise the most speakers one source may have
     meeting_transcript_directory: str = ""
+    engine_fell_back: bool = False  # set when the chosen recogniser could not load and another one runs instead
 
 
 
@@ -1183,15 +1249,25 @@ def parse_dictation_dictionary(dictionary_text: str) -> list[DictationDictionary
 
 
 _LATIN_WORD_CHARACTER = re.compile(r"[A-Za-z0-9_]")
+# Meeting text is matched against every term for every segment, and `re` only keeps 512 compiled patterns. The pattern
+# depends on the term alone (the spelling variants are fixed tables, whatever BICAPTION_ZH_CONVERSION says), so the term
+# is the whole key. The limit is far above a large dictionary (2000 entries with a few variants each): a cycle through more
+# terms than the limit would miss on every one. A compiled pattern is under 1 KiB.
+DICTATION_PATTERN_CACHE_SIZE = 16384
 
 
+@functools.lru_cache(maxsize=DICTATION_PATTERN_CACHE_SIZE)
 def dictation_term_pattern(term: str) -> re.Pattern[str]:
     """Match a dictionary term case-insensitively. A side that begins or ends with a Latin letter or digit must not touch
     another Latin letter or digit, but Chinese next to it is fine: Qwen3 and SenseVoice write "用cloudflow跑" with no
-    spaces, which the plain \\w boundary used to miss. A side that begins or ends with Chinese has no boundary."""
+    spaces, which the plain \\w boundary used to miss. A side that begins or ends with Chinese has no boundary.
+    A character also matches the other ways it can have been written (台 and 臺), so entries typed against the old
+    conversion's output still match; the text is only changed where an entry matches."""
     before = r"(?<![A-Za-z0-9_])" if _LATIN_WORD_CHARACTER.match(term[:1]) else ""
     after = r"(?![A-Za-z0-9_])" if _LATIN_WORD_CHARACTER.match(term[-1:]) else ""
-    return re.compile(f"{before}{re.escape(term)}{after}", re.IGNORECASE)
+    partners = variant_partners()
+    body = "".join(f"[{re.escape(char + partners[char])}]" if char in partners else re.escape(char) for char in term)
+    return re.compile(f"{before}{body}{after}", re.IGNORECASE)
 
 
 def has_dictation_context(text: str, context_terms: list[str]) -> bool:
@@ -1953,7 +2029,7 @@ class CloudLlmRewriteProvider(DictationRewriteProvider):
                 "Authorization": f"Bearer {api_key}",
                 "Content-Type": "application/json",
                 "Accept": "application/json",
-                "User-Agent": "BiCaption/0.1.7 (dev; macOS)",
+                "User-Agent": f"BiCaption/{app_version()} (dev; macOS)",
             },
             method="POST",
         )
@@ -2073,7 +2149,7 @@ class CloudLlmRewriteProvider(DictationRewriteProvider):
                     )
                 except Exception as retry_error:
                     trace_debug(f"Groq cloud rewrite retry error: {retry_error}")
-            trace_debug(f"Groq cloud rewrite http_error status={error.code} detail={detail[:400]}")
+            trace_debug(f"Groq cloud rewrite http_error status={error.code} detail={describe_error_body(detail)}")
             return DictationRewriteResult(text=text, backend=self.backend, applied=False, fallback_reason="cloud_llm_http_error")
         except TimeoutError:
             return DictationRewriteResult(text=text, backend=self.backend, applied=False, fallback_reason="cloud_llm_timeout")
@@ -2098,7 +2174,7 @@ def get_dictation_rewrite_provider(rewrite_mode: str) -> DictationRewriteProvide
 
 
 def _apple_stt_fallback_for_missing_models(config: SessionConfig):
-    """A fresh install defaults to Breeze, whose model file is placed by hand, and SenseVoice has to be downloaded.
+    """A fresh install defaults to TEA-ASR for dictation, and both it and SenseVoice have to be downloaded.
     When neither is there, Apple speech recognition (no download, needs a fixed locale) keeps dictation working."""
     if config.mode != "dictation" or config.source_lang == "auto":
         return None
@@ -2107,7 +2183,7 @@ def _apple_stt_fallback_for_missing_models(config: SessionConfig):
     emit({
         "type": "error",
         "code": "apple_stt_fallback",
-        "message": "Breeze 與 SenseVoice 模型都尚未安裝，這次改用 Apple 語音辨識。",
+        "message": "Breeze／TEA-ASR 無法使用，SenseVoice 模型也尚未安裝，這次改用 Apple 語音辨識。",
         "recoverable": True,
     })
     try:
@@ -2133,6 +2209,11 @@ def vad_silence_seconds(config: SessionConfig) -> float:
     return config.partial_stable_ms / 1000.0
 
 
+def zh_en_only(config) -> bool:
+    """Whether the recogniser that is actually running produces only Chinese and English."""
+    return config.stt_model in ZH_EN_ENGINES and not getattr(config, "engine_fell_back", False)
+
+
 def get_streaming_transcriber(config: SessionConfig, announce: bool = True):
     if config.stt_model == "groq-whisper":
         if not (config.dictation_cloud_api_key or "").strip():
@@ -2146,30 +2227,17 @@ def get_streaming_transcriber(config: SessionConfig, announce: bool = True):
             vocabulary_context=config.dictation_vocabulary_context if config.mode == "dictation" else "",
             personal_glossary=config.dictation_personal_glossary if config.mode == "dictation" else "",
         )
-    if config.stt_model == "breeze-asr-25":
-        if config.mode == "meeting":
-            if announce:
-                emit({"type": "session_state", "state": "connecting", "detail": "Preparing Breeze ASR 25 meeting provider..."})
-            return BreezeAsrMeetingTranscriber(
-                source_lang=config.source_lang,
-                min_silence_duration=config.partial_stable_ms / 1000.0,
-            )
-        if config.mode != "dictation":
-            raise ValueError("Breeze ASR 25 僅支援語音輸入或停頓分段會議模式")
-        if announce:
-            emit({"type": "session_state", "state": "connecting", "detail": "Preparing Breeze ASR 25 batch provider..."})
-        return BreezeAsrBatchTranscriber(
-            source_lang=config.source_lang,
-            initial_prompt=config.dictation_initial_prompt_text,
-        )
     if config.stt_model == "apple-stt":
         if announce:
             emit({"type": "session_state", "state": "connecting", "detail": "Starting Apple Speech Recognition..."})
         contextual_strings = build_qwen3_vocabulary(
             config.dictation_initial_prompt_text, config.dictation_dictionary_text, hotwords=config.dictation_hotwords,
         ) if config.mode == "dictation" else []
+        # Apple has no automatic language detection and its fallback for "auto" is English, which garbles Chinese. In subtitles
+        # and meetings "auto" therefore listens in Traditional Chinese, which also reads the English words mixed into it.
+        apple_lang = "zh-TW" if config.source_lang == "auto" and config.mode in {"subtitle", "meeting"} else config.source_lang
         transcriber = AppleSttTranscriber(
-            source_lang=config.source_lang,
+            source_lang=apple_lang,
             partial_stable_ms=config.partial_stable_ms,
             contextual_strings=contextual_strings,
         )
@@ -2181,15 +2249,18 @@ def get_streaming_transcriber(config: SessionConfig, announce: bool = True):
         if announce:
             emit({"type": "session_state", "state": "connecting", "detail": "Loading Breeze ASR model..."})
         try:
+            breeze_vocabulary = build_qwen3_vocabulary(
+                config.dictation_initial_prompt_text, config.dictation_dictionary_text, hotwords=config.dictation_hotwords,
+            ) if config.mode == "dictation" else None
             return SenseVoiceTranscriber(
                 min_silence_duration=vad_silence_seconds(config),
-                session=get_breeze_gguf_model().new_session(),
+                session=get_breeze_gguf_model().new_session(breeze_vocabulary),
             )
         except Exception as error:
             emit({
                 "type": "error",
                 "code": "breeze_gguf_unavailable",
-                "message": f"Breeze 輕量版無法使用，這次改用 SenseVoice：{error}",
+                "message": f"Breeze無法使用，這次改用 SenseVoice：{error}",
                 "recoverable": True,
             })
             apple_fallback = _apple_stt_fallback_for_missing_models(config)
@@ -2197,29 +2268,49 @@ def get_streaming_transcriber(config: SessionConfig, announce: bool = True):
                 return apple_fallback
             if announce:
                 emit({"type": "session_state", "state": "connecting", "detail": "Falling back to SenseVoice..."})
-    if config.stt_model == "qwen3-asr":
+    if config.stt_model == "tea-asr":
         if announce:
-            emit({"type": "session_state", "state": "connecting", "detail": "Loading Qwen3-ASR model..."})
+            emit({"type": "session_state", "state": "connecting", "detail": "Loading TEA-ASR model..."})
         try:
-            vocabulary = build_qwen3_vocabulary(
-                config.dictation_initial_prompt_text, config.dictation_dictionary_text, hotwords=config.dictation_hotwords)
+            # A meeting sends no dictation hot words; its terms come from the dictionary it is already allowed to use.
+            vocabulary = build_qwen3_vocabulary("", config.meeting_dictionary_text) if config.mode == "meeting" else (
+                build_qwen3_vocabulary(
+                    config.dictation_initial_prompt_text, config.dictation_dictionary_text, hotwords=config.dictation_hotwords))
             return SenseVoiceTranscriber(
                 min_silence_duration=vad_silence_seconds(config),
-                session=get_qwen3_model().new_session(vocabulary),
+                session=get_tea_asr_model().new_session(vocabulary),
             )
         except Exception as error:
+            config.engine_fell_back = True
             emit({
                 "type": "error",
-                "code": "qwen3_asr_unavailable",
-                "message": f"Qwen3-ASR 無法使用，這次改用 SenseVoice：{error}",
+                "code": "tea_asr_unavailable",
+                "message": f"TEA-ASR 無法使用，這次改用 SenseVoice：{error}",
                 "recoverable": True,
             })
+            apple_fallback = _apple_stt_fallback_for_missing_models(config)
+            if apple_fallback is not None:
+                return apple_fallback
             if announce:
                 emit({"type": "session_state", "state": "connecting", "detail": "Falling back to SenseVoice..."})
     vocabulary = None
-    if config.mode == "dictation" and config.stt_model != "qwen3-asr":
+    if config.mode == "dictation":
         vocabulary = build_qwen3_vocabulary(config.dictation_initial_prompt_text, config.dictation_dictionary_text, hotwords=config.dictation_hotwords)
     return SenseVoiceTranscriber(min_silence_duration=vad_silence_seconds(config), vocabulary=vocabulary)
+
+
+def recognizer_writes_traditional(transcriber) -> bool:
+    """True only for the recognisers known to write Traditional Chinese: Breeze, TEA-ASR and Apple speech
+    listening in zh-TW. Anything else, including a recogniser added later, is converted as a Simplified writer."""
+    if isinstance(transcriber, AppleSttTranscriber):
+        return str(getattr(transcriber, "locale", "")).lower() == "zh-tw"
+    if isinstance(transcriber, SenseVoiceTranscriber):
+        return isinstance(getattr(transcriber, "recognizer", None), (BreezeGgufSession, TeaAsrSession))
+    return False
+
+
+def wants_traditional(source_lang: str, target_lang: str) -> bool:
+    return (source_lang or "").lower() in {"zh-tw", "zh-hant"} or (target_lang or "").lower() in {"zh-tw", "zh-hant"}
 
 
 @dataclass
@@ -2234,6 +2325,8 @@ class TranscriptChunk:
     detected_lang: str = ""
     # The speech this text came from (16 kHz mono float32). Only meeting transcribers fill it, for speaker clustering.
     audio: Any = field(default=None, repr=False, compare=False)
+    # The text as shown and saved, converted once; None until then. source_text stays what the translator is given.
+    display_text: str | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass
@@ -2610,115 +2703,6 @@ def run_transcribe_probe(model_path: str = "", audio_path: str = "") -> dict[str
     return result
 
 
-def get_breeze_asr_model_path() -> str:
-    cache_root = os.environ.get("HUGGINGFACE_HUB_CACHE", "").strip()
-    if not cache_root:
-        hf_home = os.environ.get("HF_HOME", "").strip() or os.path.join(os.path.expanduser("~"), ".cache", "huggingface")
-        cache_root = os.path.join(hf_home, "hub")
-    return os.path.join(
-        cache_root,
-        f"models--{BREEZE_ASR_MODEL_ID.replace('/', '--')}",
-        "snapshots",
-        BREEZE_ASR_MODEL_REVISION,
-    )
-
-
-def warm_breeze_asr_model() -> None:
-    """Load the pinned MLX model into the current sidecar process once."""
-    model_path = get_breeze_asr_model_path()
-    if not os.path.isfile(os.path.join(model_path, "config.json")):
-        raise RuntimeError("pinned Breeze model snapshot is missing")
-    import mlx.core as mx  # type: ignore
-    from mlx_whisper.transcribe import ModelHolder  # type: ignore
-    ModelHolder.get_model(model_path, mx.float16)
-
-
-def transcribe_breeze_asr_in_process(
-    audio: np.ndarray,
-    source_lang: str | None,
-    initial_prompt: str = "",
-) -> dict[str, Any]:
-    """Transcribe an already VAD-delimited segment with the warm MLX cache."""
-    import mlx_whisper  # type: ignore
-
-    normalized_source = normalize_mlx_whisper_lang(source_lang or "auto")
-    kwargs: dict[str, Any] = {"verbose": False}
-    if normalized_source:
-        kwargs["language"] = normalized_source
-    normalized_prompt = normalize_text(initial_prompt)
-    if normalized_prompt:
-        kwargs["initial_prompt"] = normalized_prompt
-    return mlx_whisper.transcribe(
-        audio.astype(np.float32),
-        path_or_hf_repo=get_breeze_asr_model_path(),
-        **kwargs,
-    )
-
-
-class BreezeAsrBatchTranscriber:
-    """Opt-in MLX batch transcriber pinned to the Breeze ASR 25 conversion."""
-
-    def __init__(self, source_lang: str = "auto", initial_prompt: str = "") -> None:
-        self.finalized_ids: set[str] = set()
-        self._segment_counter = 0
-        self._source_lang = normalize_mlx_whisper_lang(source_lang)
-        self._initial_prompt = normalize_text(initial_prompt)
-        self._failure_reported = False
-        try:
-            warm_breeze_asr_model()
-        except Exception as error:
-            self._report_failure("breeze_asr_unavailable", "Breeze ASR runtime 或固定版本模型尚未就緒。")
-            raise RuntimeError("Breeze ASR runtime unavailable") from error
-
-    def feed_audio(self, samples: np.ndarray, base_time_ms: int) -> list[TranscriptChunk]:
-        return []
-
-    def flush(self, base_time_ms: int) -> list[TranscriptChunk]:
-        return []
-
-    def stop(self) -> None:
-        return
-
-    def _report_failure(self, code: str, message: str) -> None:
-        if self._failure_reported:
-            return
-        self._failure_reported = True
-        emit({"type": "error", "code": code, "message": message, "recoverable": True})
-
-    def transcribe_buffer(self, audio: np.ndarray, base_time_ms: int) -> list[TranscriptChunk]:
-        if audio.size < (SAMPLE_RATE * 0.3):
-            return []
-        if audio.size > SAMPLE_RATE * BREEZE_ASR_MAX_AUDIO_SECONDS:
-            self._report_failure("breeze_asr_failed", f"Breeze ASR 單次語音最長 {BREEZE_ASR_MAX_AUDIO_SECONDS} 秒，已切回本機快速辨識。")
-            return []
-        try:
-            payload = transcribe_breeze_asr_in_process(
-                audio,
-                self._source_lang,
-                self._initial_prompt,
-            )
-            text = normalize_text(str(payload.get("text", "")))
-            detected_lang = normalize_text(str(payload.get("language", self._source_lang or "")))
-        except Exception as error:
-            trace_debug(f"Breeze ASR in-process dictation error: {error}")
-            self._report_failure("breeze_asr_failed", "Breeze ASR 發生錯誤，未保留不完整輸出。")
-            return []
-        if not text:
-            return []
-        self._segment_counter += 1
-        duration_ms = int(audio.size / SAMPLE_RATE * 1000)
-        return [TranscriptChunk(
-            mode=_emit_context["mode"],
-            session_id=_emit_context["sessionId"],
-            segment_id=f"breeze-asr-25-{self._segment_counter}",
-            source_text=text,
-            started_at_ms=base_time_ms,
-            ended_at_ms=base_time_ms + duration_ms,
-            confidence=0.0,
-            detected_lang=detected_lang,
-        )]
-
-
 class GroqWhisperBatchTranscriber:
     """Batch dictation transcriber backed by Groq audio transcription."""
 
@@ -2787,7 +2771,7 @@ class GroqWhisperBatchTranscriber:
                 "Authorization": f"Bearer {self._api_key}",
                 "Content-Type": f"multipart/form-data; boundary={boundary}",
                 "Accept": "application/json",
-                "User-Agent": "BiCaption/0.1.7 (dev; macOS)",
+                "User-Agent": f"BiCaption/{app_version()} (dev; macOS)",
             },
             method="POST",
         )
@@ -2816,7 +2800,7 @@ class GroqWhisperBatchTranscriber:
                 detail = error.read().decode("utf-8", errors="ignore")
             except Exception:
                 detail = ""
-            trace_debug(f"Groq transcription http_error status={error.code} detail={detail[:400]}")
+            trace_debug(f"Groq transcription http_error status={error.code} detail={describe_error_body(detail)}")
             if is_groq_transcription_quota_error(error.code, detail):
                 emit({
                     "type": "error",
@@ -2857,10 +2841,112 @@ SCREENCAPTUREKIT_DEVICE_ID = "__screencapturekit__"
 DISABLED_DEVICE_ID = "__disabled__"
 
 
+class WarmMicHub:
+    """Keeps one microphone stream open and the last few hundred milliseconds of it, so a dictation that starts on a key press
+    can begin with the audio from just before the press. Opening a stream per press loses the first ~200 ms.
+
+    A capture attaches by handing in a feed callable: it first receives the buffered pre-roll, then every new block, so the
+    audio it sees is contiguous. Detaching leaves the stream running."""
+
+    PRE_ROLL_MS = 450
+    BLOCKSIZE = 1024
+    STALE_AFTER_SECONDS = 1.0
+
+    def __init__(self, stream_factory=None) -> None:
+        self._stream_factory = stream_factory
+        self._lock = threading.Lock()
+        self._stream = None
+        self._device_index: int | None = None
+        self._ring: collections.deque[np.ndarray] = collections.deque(
+            maxlen=max(1, math.ceil(self.PRE_ROLL_MS * SAMPLE_RATE / 1000 / self.BLOCKSIZE)))
+        self._feed = None
+        self._last_block_at = 0.0
+        self._default_input_id: int | None = None
+        self._opened_as_default = False  # False for a device the user picked, even if it happens to be the default
+        # Set by the app's setting: dictation then records through this stream and never opens a second one.
+        self.wanted = False
+
+    @property
+    def device_index(self) -> int | None:
+        return self._device_index
+
+    def follows_default(self) -> bool:
+        """True while the stream was opened as the system default and that is still the current default input."""
+        return (self._opened_as_default and self.is_ready_for(self._device_index) and self._default_input_id is not None
+                and system_default_input_id() == self._default_input_id)
+
+    def _callback(self, indata, _frames, _time_info, _status) -> None:
+        mono = np.copy(indata[:, 0])
+        with self._lock:
+            self._last_block_at = time.monotonic()
+            feed = self._feed
+            if feed is None:
+                self._ring.append(mono)
+        if feed is not None:
+            feed(mono)
+
+    def start(self, device_index: int | None, as_default: bool = False) -> None:
+        if device_index is None:
+            self.stop()
+            return
+        if self.is_ready_for(device_index) and system_default_input_id() == self._default_input_id:
+            self._opened_as_default = as_default
+            return
+        self.stop()
+        require_working_audio()
+        factory = self._stream_factory or (lambda cb, dev: sd.InputStream(
+            samplerate=SAMPLE_RATE, channels=CHANNELS, dtype="float32", device=dev, callback=cb, blocksize=self.BLOCKSIZE))
+        stream = factory(self._callback, device_index)
+        stream.start()
+        with self._lock:
+            self._stream = stream
+            self._device_index = device_index
+            self._default_input_id = system_default_input_id()
+            self._opened_as_default = as_default
+            self._last_block_at = time.monotonic()
+            self._ring.clear()
+        trace_debug(f"warm mic started device_index={device_index}")
+
+    def stop(self) -> None:
+        with self._lock:
+            stream, self._stream = self._stream, None
+            self._device_index = None
+            self._feed = None
+            self._ring.clear()
+        if stream is not None:
+            close_stream(stream)
+            trace_debug("warm mic stopped")
+
+    def is_ready_for(self, device_index: int | None) -> bool:
+        """True while the stream runs on this device and has produced audio recently (a stalled one is not trusted)."""
+        with self._lock:
+            return (self._stream is not None and device_index is not None and self._device_index == device_index
+                    and time.monotonic() - self._last_block_at < self.STALE_AFTER_SECONDS)
+
+    def attach(self, feed) -> int:
+        """Replays the pre-roll into `feed`, then routes live blocks to it. Returns the pre-roll length in samples."""
+        with self._lock:
+            pre_roll = list(self._ring)
+            self._ring.clear()
+            self._feed = feed
+        for block in pre_roll:
+            feed(block)
+        return int(sum(block.size for block in pre_roll))
+
+    def detach(self) -> None:
+        with self._lock:
+            self._feed = None
+
+
+WARM_MIC = WarmMicHub()
+
+
 class AudioCapture:
     def __init__(self, device_id: str, chunk_ms: int, output_device_id: str | None = None,
-                 sck_pipe_path: str | None = None, sck_sample_rate: int = 48000) -> None:
+                 sck_pipe_path: str | None = None, sck_sample_rate: int = 48000, use_warm_mic: bool = False) -> None:
         self.device_id = device_id
+        self._use_warm_mic = use_warm_mic
+        self._warm_attached = False
         self._mic_disabled = device_id == DISABLED_DEVICE_ID
         if self._mic_disabled:
             self.device_index = None
@@ -2910,7 +2996,7 @@ class AudioCapture:
         self._sck_bytes_received += byte_count
         self._sck_samples_received += sample_count
         self._sck_chunks_received += 1
-        if now - self._sck_last_trace_at_monotonic < 1.0:
+        if now - self._sck_last_trace_at_monotonic < (1.0 if trace_content_enabled() else 10.0):
             return
         self._sck_last_trace_at_monotonic = now
         elapsed_ms = int((now - self._sck_started_at_monotonic) * 1000)
@@ -3010,7 +3096,21 @@ class AudioCapture:
         # Previously tied to chunk_ms, but that created 200ms+ buffers.
         # 1024 samples = 64ms at 16kHz — matches Apple's recommended tap size.
         blocksize = 1024
-        if not self._mic_disabled:
+        require_working_audio()
+        if not self._mic_disabled and self._use_warm_mic and WARM_MIC.wanted and not WARM_MIC.is_ready_for(self.device_index):
+            try:
+                WARM_MIC.start(self.device_index, self.device_id == SYSTEM_DEFAULT_DEVICE_ID)
+            except Exception as error:
+                trace_debug(f"warm mic reopen failed ({error}); opening for this recording only")
+                require_working_audio()
+        if not self._mic_disabled and self._use_warm_mic and WARM_MIC.is_ready_for(self.device_index):
+            def feed(mono: np.ndarray) -> None:
+                self.level = max(0.0, min(1.0, math.sqrt(float(np.mean(np.abs(mono))) * 8)))
+                self.queue.put(mono)
+            pre_roll_samples = WARM_MIC.attach(feed)
+            self._warm_attached = True
+            trace_debug(f"AudioCapture.start warm mic pre_roll_ms={int(pre_roll_samples * 1000 / SAMPLE_RATE)}")
+        elif not self._mic_disabled:
             self.stream = sd.InputStream(
                 samplerate=SAMPLE_RATE, channels=CHANNELS, dtype="float32",
                 device=self.device_index, callback=self._make_callback(self.queue, is_primary=True),
@@ -3069,10 +3169,14 @@ class AudioCapture:
                 f"bytes={self._sck_bytes_received} samples={self._sck_samples_received} "
                 f"chunks={self._sck_chunks_received}"
             )
+        if self._warm_attached:
+            WARM_MIC.detach()
+            self._warm_attached = False
+            if not WARM_MIC.wanted:
+                WARM_MIC.stop()
         for s in [self.stream, self.output_stream]:
             if s is not None:
-                s.stop()
-                s.close()
+                close_stream(s)
         self.stream = None
         self.output_stream = None
         # Close Electron SCK pipe if open.
@@ -3179,11 +3283,7 @@ SENSEVOICE_IDLE_TTL_SECONDS = float(os.environ.get("BICAPTION_SENSEVOICE_IDLE_SE
 # the transcribe.cpp Python binding (~60% less memory in the benchmark). Anything else keeps sherpa-onnx.
 SENSEVOICE_BACKEND_ENV = "BICAPTION_SENSEVOICE_BACKEND"
 SENSEVOICE_GGUF_PATH_ENV = "BICAPTION_SENSEVOICE_GGUF"
-# BICAPTION_SENSEVOICE_BACKEND=qwen3 plus BICAPTION_QWEN3_GGUF=<model.gguf> swaps the recogniser behind the same VAD for
-# Qwen3-ASR 0.6B, fed the personal vocabulary and a fixed Traditional-Chinese prompt. It is ~3x bigger in memory
-# (about 1 GB in use), so it is released after three idle minutes instead of ten.
-QWEN3_GGUF_PATH_ENV = "BICAPTION_QWEN3_GGUF"
-QWEN3_IDLE_TTL_SECONDS = float(os.environ.get("BICAPTION_QWEN3_IDLE_SECONDS", "180"))
+# Fixed Traditional-Chinese prompt for the Qwen3-ASR family (TEA-ASR is a tune of it).
 QWEN3_CONTEXT_PROMPT = "以下是台灣人用繁體中文口語說的話，常夾雜英文技術名詞。"
 
 
@@ -3277,9 +3377,56 @@ class Qwen3AsrModel(_SessionTracking):
             pass
 
 
+# Engines for Chinese and English only: the translator prepares just those sources.
+ZH_EN_ENGINES = ("tea-asr",)
+TEA_ASR_GGUF_PATH_ENV = "BICAPTION_TEA_ASR_GGUF"
+TEA_ASR_IDLE_TTL_SECONDS = float(os.environ.get("BICAPTION_TEA_ASR_IDLE_SECONDS", "180"))
+# Required, not a preference: without it TEA-ASR 1.1 writes its own language tag into the transcript and Mandarin-only
+# speech comes out as garbage.
+TEA_ASR_LANGUAGE = "zh"
+# TEA-ASR marks some tokens with Private Use Area characters that its original tokenizer strips when decoding; the GGUF
+# keeps them.
+_PRIVATE_USE_CHARACTERS = re.compile("[\ue000-\uf8ff]+")
+
+
+class TeaAsrSession(Qwen3AsrSession):
+    def __init__(self, session, vocabulary: list[str] | None) -> None:
+        super().__init__(session, vocabulary)
+        self._options["language"] = TEA_ASR_LANGUAGE
+        self._traditional = OpenCC("s2t")
+
+    def recognize(self, audio: np.ndarray) -> tuple[str, str]:
+        import transcribe_cpp
+
+        try:
+            text, language = super().recognize(audio)
+        except transcribe_cpp.OutputTruncated as error:  # OutputRepetition included: keep what was decoded
+            partial = error.partial_result
+            if partial is None:
+                raise
+            trace_debug(f"TEA-ASR decode cut short: {error}")
+            text, language = partial.text, partial.language
+        # The app's own Traditional-Chinese conversion is skipped for some language settings, so this session converts
+        # its text itself, and the app does not convert it again (_remember_scripts). Reporting "zh" (transcribe.cpp
+        # reports nothing for a forced language) does not affect that.
+        cleaned = _PRIVATE_USE_CHARACTERS.sub("", text)
+        converted = convert_recognized(cleaned, simplified_source=False, legacy=self._traditional)
+        return converted, language or TEA_ASR_LANGUAGE
+
+
+class TeaAsrModel(Qwen3AsrModel):
+    """TEA-ASR 1.1 (Qwen3-ASR 1.7B tuned for Taiwan Mandarin and code-switching) as a Q6_K GGUF."""
+
+    def new_session(self, vocabulary: list[str] | None = None) -> TeaAsrSession:
+        return self._track(TeaAsrSession(self._model.session(), vocabulary))
+
+
 BREEZE_GGUF_PATH_ENV = "BICAPTION_BREEZE_GGUF"
 BREEZE_GGUF_IDLE_TTL_SECONDS = float(os.environ.get("BICAPTION_BREEZE_GGUF_IDLE_SECONDS", "180"))
-BREEZE_GGUF_LANGUAGE = "zh"  # Breeze ASR 25 is tuned for Taiwanese Mandarin with English terms; it ignores hot-words and prompts
+BREEZE_GGUF_LANGUAGE = "zh"  # Breeze ASR 25 is tuned for Taiwanese Mandarin with English terms
+# Breeze is a Whisper model, so vocabulary reaches it as Whisper's initial prompt (a "、"-joined term list, most
+# important first). Whisper reads at most ~224 prompt tokens and a long prompt invites hallucination, so it is capped.
+BREEZE_GGUF_PROMPT_MAX_CHARS = 300
 
 
 # Whisper-family models invent subtitle credits and sign-offs when a segment is only noise or silence.
@@ -3299,14 +3446,33 @@ def is_whisper_hallucination(text: str) -> bool:
     return bool(WHISPER_HALLUCINATION_PATTERN.match((text or "").strip()))
 
 
+def build_breeze_gguf_prompt(vocabulary: list[str] | None, max_chars: int = BREEZE_GGUF_PROMPT_MAX_CHARS) -> str:
+    """Whisper initial prompt from the vocabulary: whole terms in priority order until the character cap."""
+    parts: list[str] = []
+    used = 0
+    for term in vocabulary or []:
+        extra = len(term) + (1 if parts else 0)
+        if used + extra > max_chars:
+            break
+        parts.append(term)
+        used += extra
+    return "、".join(parts)
+
+
 class BreezeGgufSession:
-    def __init__(self, session) -> None:
+    def __init__(self, session, initial_prompt: str = "") -> None:
         self._session = session
+        self._initial_prompt = initial_prompt
 
     def recognize(self, audio: np.ndarray) -> tuple[str, str]:
-        result = self._session.run(np.asarray(audio, dtype=np.float32), language=BREEZE_GGUF_LANGUAGE)
+        kwargs: dict[str, Any] = {"language": BREEZE_GGUF_LANGUAGE}
+        if self._initial_prompt:
+            import transcribe_cpp
+
+            kwargs["family"] = transcribe_cpp.WhisperRunOptions(initial_prompt=self._initial_prompt)
+        result = self._session.run(np.asarray(audio, dtype=np.float32), **kwargs)
         if is_whisper_hallucination(result.text):
-            trace_debug(f"Breeze GGUF dropped a silence hallucination: {result.text!r}")
+            trace_debug(f"Breeze GGUF dropped a silence hallucination: {private_text(result.text)}")
             return "", result.language
         return result.text, result.language
 
@@ -3321,7 +3487,7 @@ class BreezeGgufModel(_SessionTracking):
         self._model = transcribe_cpp.Model(model_path)
 
     def new_session(self, vocabulary: list[str] | None = None) -> BreezeGgufSession:
-        return self._track(BreezeGgufSession(self._model.session()))
+        return self._track(BreezeGgufSession(self._model.session(), build_breeze_gguf_prompt(vocabulary)))
 
     def close(self) -> None:
         try:
@@ -3354,18 +3520,7 @@ class GgufSenseVoiceModel(_SessionTracking):
 
 def _build_sensevoice_backend():
     requested = os.environ.get(SENSEVOICE_BACKEND_ENV, "").strip().lower()
-    if requested == "qwen3":
-        model_path = os.environ.get(QWEN3_GGUF_PATH_ENV, "").strip()
-        try:
-            if not model_path or not os.path.isfile(model_path):
-                raise FileNotFoundError(f"{QWEN3_GGUF_PATH_ENV} does not point to a file: {model_path!r}")
-            backend = Qwen3AsrModel(model_path)
-            _close_model_at_exit(backend)
-            trace_debug(f"SenseVoice backend: qwen3 ({os.path.basename(model_path)})")
-            return backend
-        except Exception as error:  # a broken experiment must never take dictation down
-            trace_debug(f"Qwen3-ASR unavailable ({error}); falling back to sherpa-onnx")
-    elif requested == "gguf":
+    if requested == "gguf":
         model_path = os.environ.get(SENSEVOICE_GGUF_PATH_ENV, "").strip()
         try:
             if not model_path or not os.path.isfile(model_path):
@@ -3386,58 +3541,61 @@ def _build_sensevoice_backend():
     )
 
 
-QWEN3_MODEL_FILE = "Qwen3-ASR-0.6B-Q4_K_M.gguf"
-_qwen3_model = None
-_qwen3_model_last_used = 0.0
-_qwen3_model_lock = threading.Lock()
 
 
-def qwen3_model_path() -> str:
-    """The model sits next to the other local models (BICAPTION_MODEL_DIR); the env var is only an override for tests."""
-    return os.environ.get(QWEN3_GGUF_PATH_ENV, "").strip() or os.path.join(MODEL_BASE_DIR, QWEN3_MODEL_FILE)
+TEA_ASR_MODEL_FILE = "TEA-ASR-1.1-Q6_K.gguf"
+_tea_asr_model = None
+_tea_asr_model_last_used = 0.0
+_tea_asr_model_lock = threading.Lock()
 
 
-def get_qwen3_model() -> "Qwen3AsrModel":
-    """Load the Qwen3-ASR model once and reuse it; raises RuntimeError with a readable reason when it cannot run."""
-    global _qwen3_model, _qwen3_model_last_used
-    with _qwen3_model_lock:
-        if _qwen3_model is None:
-            path = qwen3_model_path()
+def tea_asr_model_path() -> str:
+    return os.environ.get(TEA_ASR_GGUF_PATH_ENV, "").strip() or os.path.join(MODEL_BASE_DIR, TEA_ASR_MODEL_FILE)
+
+
+def get_tea_asr_model() -> "TeaAsrModel":
+    """Load TEA-ASR once and reuse it; raises RuntimeError with a readable reason when it cannot run."""
+    global _tea_asr_model, _tea_asr_model_last_used
+    if _tea_asr_model is None and os.path.isfile(tea_asr_model_path()):
+        # About 3 GB is coming: do not wait for the idle timers of models no session holds. Done before taking this
+        # model's lock so the two directions can never wait on each other.
+        release_idle_breeze_gguf_model(0)
+    with _tea_asr_model_lock:
+        if _tea_asr_model is None:
+            path = tea_asr_model_path()
             if not os.path.isfile(path):
-                raise RuntimeError(f"找不到 Qwen3-ASR 模型檔：{path}")
+                raise RuntimeError(f"找不到 TEA-ASR 模型檔：{path}")
             try:
-                model = Qwen3AsrModel(path)
+                model = TeaAsrModel(path)
             except ImportError as error:
-                raise RuntimeError("Qwen3-ASR 需要 transcribe-cpp 套件") from error
+                raise RuntimeError("TEA-ASR 需要 transcribe-cpp 套件") from error
             _close_model_at_exit(model)
-            _qwen3_model = model
-            trace_debug(f"Qwen3-ASR engine loaded ({os.path.basename(path)})")
-        _qwen3_model_last_used = time.monotonic()
-        return _qwen3_model
+            _tea_asr_model = model
+            trace_debug(f"TEA-ASR engine loaded ({os.path.basename(path)})")
+        _tea_asr_model_last_used = time.monotonic()
+        return _tea_asr_model
 
 
-def release_idle_qwen3_model(ttl_seconds: float | None = None) -> bool:
-    """Close and drop the cached model (about 1 GB while in use) once it has been idle. A session that is still alive keeps
-    it open: the watchdog simply tries again on its next tick."""
-    global _qwen3_model
-    with _qwen3_model_lock:
-        if _qwen3_model is None:
+def release_idle_tea_asr_model(ttl_seconds: float | None = None) -> bool:
+    """Close and drop the cached model (about 3 GB while in use) once it has been idle and no session holds it."""
+    global _tea_asr_model
+    with _tea_asr_model_lock:
+        if _tea_asr_model is None:
             return False
-        if time.monotonic() - _qwen3_model_last_used < (QWEN3_IDLE_TTL_SECONDS if ttl_seconds is None else ttl_seconds):
+        if time.monotonic() - _tea_asr_model_last_used < (TEA_ASR_IDLE_TTL_SECONDS if ttl_seconds is None else ttl_seconds):
             return False
-        if _qwen3_model.in_use():
+        if _tea_asr_model.in_use():
             return False
-        released, _qwen3_model = _qwen3_model, None
+        released, _tea_asr_model = _tea_asr_model, None
     released.close()
-    del released
-    gc.collect()
+    trace_debug("TEA-ASR engine released")
     return True
 
 
-def reset_qwen3_model_cache() -> None:
-    global _qwen3_model
-    with _qwen3_model_lock:
-        _qwen3_model = None
+def reset_tea_asr_model_cache() -> None:
+    global _tea_asr_model
+    with _tea_asr_model_lock:
+        _tea_asr_model = None
 
 
 BREEZE_GGUF_MODEL_FILE = "Breeze-ASR-25-Q4_K_M.gguf"
@@ -3453,6 +3611,8 @@ def breeze_gguf_model_path() -> str:
 def get_breeze_gguf_model() -> "BreezeGgufModel":
     """Load the Breeze GGUF model once and reuse it; raises RuntimeError with a readable reason when it cannot run."""
     global _breeze_gguf_model, _breeze_gguf_model_last_used
+    if _breeze_gguf_model is None and os.path.isfile(breeze_gguf_model_path()):
+        release_idle_tea_asr_model(0)
     with _breeze_gguf_model_lock:
         if _breeze_gguf_model is None:
             path = breeze_gguf_model_path()
@@ -3461,7 +3621,7 @@ def get_breeze_gguf_model() -> "BreezeGgufModel":
             try:
                 model = BreezeGgufModel(path)
             except ImportError as error:
-                raise RuntimeError("Breeze 輕量版需要 transcribe-cpp 套件") from error
+                raise RuntimeError("Breeze需要 transcribe-cpp 套件") from error
             _close_model_at_exit(model)
             _breeze_gguf_model = model
             trace_debug(f"Breeze GGUF engine loaded ({os.path.basename(path)})")
@@ -3492,6 +3652,28 @@ def reset_breeze_gguf_model_cache() -> None:
         _breeze_gguf_model = None
 
 
+def _dictation_model_to_load(stt_model: str):
+    """(is it cached, how to load it) for the local model a dictation with this engine will use; None for the engines
+    that have no model of ours. A missing or unusable choice ends up on SenseVoice, as a session would."""
+    if stt_model == "tea-asr" and os.path.isfile(tea_asr_model_path()):
+        return _tea_asr_model is not None, get_tea_asr_model
+    if stt_model == "breeze-gguf" and os.path.isfile(breeze_gguf_model_path()):
+        return _breeze_gguf_model is not None, get_breeze_gguf_model
+    if stt_model == "sensevoice" and os.path.isfile(os.path.join(SENSEVOICE_MODEL_DIR, "model.int8.onnx")):
+        return _sensevoice_recognizer is not None, get_sensevoice_recognizer
+    return None
+
+
+def release_other_dictation_models(stt_model: str) -> None:
+    """Lets go of the cached models of engines other than this one. A model a session is using stays."""
+    if stt_model != "tea-asr":
+        release_idle_tea_asr_model(0)
+    if stt_model != "breeze-gguf":
+        release_idle_breeze_gguf_model(0)
+    if stt_model != "sensevoice":
+        release_idle_sensevoice_recognizer(0)
+
+
 def get_sensevoice_recognizer():
     """Build the SenseVoice backend once and reuse it; loading it on every hotkey press cost ~0.9s."""
     global _sensevoice_recognizer, _sensevoice_recognizer_last_used
@@ -3504,23 +3686,23 @@ def get_sensevoice_recognizer():
 
 def acquire_sensevoice_session(vocabulary: list[str] | None = None):
     backend = get_sensevoice_recognizer()
-    if isinstance(backend, (GgufSenseVoiceModel, Qwen3AsrModel)):
+    if isinstance(backend, GgufSenseVoiceModel):
         return backend.new_session(vocabulary)
     return SherpaSenseVoiceSession(backend)
 
 
 def release_idle_sensevoice_recognizer(ttl_seconds: float | None = None) -> bool:
-    """Drop the cached recognizer after ttl_seconds without a get (the Qwen3 model, ~1 GB, goes sooner than SenseVoice).
+    """Drop the cached recognizer after ttl_seconds without a get.
     GGUF-backed models are closed explicitly and only once no session is alive; the sherpa recogniser is simply dropped."""
     global _sensevoice_recognizer
     with _sensevoice_recognizer_lock:
         if _sensevoice_recognizer is None:
             return False
         if ttl_seconds is None:
-            ttl_seconds = QWEN3_IDLE_TTL_SECONDS if isinstance(_sensevoice_recognizer, Qwen3AsrModel) else SENSEVOICE_IDLE_TTL_SECONDS
+            ttl_seconds = SENSEVOICE_IDLE_TTL_SECONDS
         if time.monotonic() - _sensevoice_recognizer_last_used < ttl_seconds:
             return False
-        closable = isinstance(_sensevoice_recognizer, (GgufSenseVoiceModel, Qwen3AsrModel))
+        closable = isinstance(_sensevoice_recognizer, GgufSenseVoiceModel)
         if closable and _sensevoice_recognizer.in_use():
             return False
         released, _sensevoice_recognizer = _sensevoice_recognizer, None
@@ -3535,7 +3717,7 @@ def _sensevoice_idle_watchdog() -> None:
     while True:
         time.sleep(60)
         release_idle_sensevoice_recognizer()
-        release_idle_qwen3_model()
+        release_idle_tea_asr_model()
         release_idle_breeze_gguf_model()
 
 
@@ -3905,77 +4087,15 @@ class SenseVoiceTranscriber:
         )]
 
 
-class BreezeAsrMeetingTranscriber(BreezeAsrBatchTranscriber):
-    """Run Breeze after VAD closes a meeting speech segment.
-
-    Breeze itself remains batch-only.  This adapter deliberately mirrors the
-    existing local meeting engines: it never produces partial text and only
-    invokes the batch model once the shared Silero VAD reports a completed
-    speech segment.
-    """
-
-    def __init__(
-        self,
-        source_lang: str = "auto",
-        min_silence_duration: float = 0.3,
-        pre_roll_ms: int | None = None,
-        vad_threshold: float | None = None,
-    ) -> None:
-        super().__init__(source_lang=source_lang)
-        if pre_roll_ms is None and vad_threshold is None:
-            self.segmenter = make_vad_segmenter(min_silence_duration)
-        else:
-            self.segmenter = VadSegmenter(min_silence_duration, pre_roll_ms=pre_roll_ms, threshold=vad_threshold)
+def _recognizer_of(transcriber) -> dict[str, Any]:
+    """Keyword arguments that carry a transcriber's recogniser into its replacement, so a segmentation change mid-meeting
+    does not swap the chosen engine for SenseVoice."""
+    recognizer = getattr(transcriber, "recognizer", None)
+    return {"session": recognizer} if recognizer is not None else {}
 
 
-    def transcribe_buffer(self, audio: np.ndarray, base_time_ms: int) -> list[TranscriptChunk]:
-        if audio.size < MIN_SPEECH_SAMPLES:
-            return []
-        if audio.size > SAMPLE_RATE * BREEZE_ASR_MAX_AUDIO_SECONDS:
-            self._report_failure("breeze_asr_failed", f"Breeze ASR 單次語音最長 {BREEZE_ASR_MAX_AUDIO_SECONDS} 秒。")
-            return []
-        try:
-            payload = transcribe_breeze_asr_in_process(audio, self._source_lang)
-            text = normalize_text(str(payload.get("text", "")))
-            detected_lang = normalize_text(str(payload.get("language", self._source_lang or "")))
-        except Exception as error:
-            trace_debug(f"Breeze ASR meeting in-process error: {error}")
-            self._report_failure("breeze_asr_failed", "Breeze ASR 無法完成這段會議辨識。")
-            return []
-        if not text:
-            return []
-        self._segment_counter += 1
-        duration_ms = int(audio.size / SAMPLE_RATE * 1000)
-        return [TranscriptChunk(
-            mode=_emit_context["mode"],
-            session_id=_emit_context["sessionId"],
-            segment_id=f"breeze-asr-25-{self._segment_counter}",
-            source_text=text,
-            started_at_ms=base_time_ms,
-            ended_at_ms=base_time_ms + duration_ms,
-            confidence=0.0,
-            detected_lang=detected_lang,
-        )]
-
-    def _transcribe_segments(self, segments: list[VadSegment]) -> list[TranscriptChunk]:
-        results: list[TranscriptChunk] = []
-        for segment in segments:
-            if segment.speech_samples < MIN_SPEECH_SAMPLES:
-                continue
-            for chunk in self.transcribe_buffer(segment.samples, segment.start_ms):
-                chunk.started_at_ms = segment.start_ms
-                chunk.ended_at_ms = segment.end_ms
-                chunk.audio = segment.samples
-                results.append(chunk)
-        return results
-
-    def feed_audio(self, samples: np.ndarray, base_time_ms: int) -> list[TranscriptChunk]:
-        if samples.size == 0:
-            return []
-        return self._transcribe_segments(self.segmenter.feed(samples, base_time_ms))
-
-    def flush(self, base_time_ms: int) -> list[TranscriptChunk]:
-        return self._transcribe_segments(self.segmenter.flush())
+def _is_cjk_char(char: str) -> bool:
+    return "\u3400" <= char <= "\u9fff" or "\u3000" <= char <= "\u303f" or "\uff00" <= char <= "\uffef"
 
 
 class AppleSttTranscriber:
@@ -4009,6 +4129,12 @@ class AppleSttTranscriber:
     UNLOCK_TAIL_WORDS = 3
     # Number of recent promoted texts to keep for deduplication.
     DEDUP_HISTORY = 10
+    # Continuous speech never lets the partial settle, so waiting for stability would leave the live text unfinished for as
+    # long as the person keeps talking. Past this much unpromoted text the older part is finished and the tail goes on.
+    MAX_UNPROMOTED_CJK_CHARS = 36
+    MAX_UNPROMOTED_WORDS = 24
+    PROMOTE_KEEP_CJK_CHARS = 10  # the end of the text, which Apple is still revising, stays a live partial
+    PROMOTE_KEEP_WORDS = 4
 
     def __init__(self, source_lang: str = "en", partial_stable_ms: int = 600, contextual_strings: list[str] | None = None) -> None:
         self.partial_stable_ms = partial_stable_ms
@@ -4037,6 +4163,28 @@ class AppleSttTranscriber:
         # Recent promoted texts for deduplication (prevents re-emitting
         # already-promoted content when offset calculation drifts).
         self._recent_promoted: list[str] = []
+        # In a meeting each source has its own transcriber; its live text says which one it belongs to.
+        self.partial_source: str | None = None
+
+    def _promote_head_of_long_partial(self, results: list[TranscriptChunk], full_text: str, offset: int, base_time_ms: int) -> None:
+        """Finishes the older part of a long unpromoted partial and leaves its end as the live partial."""
+        if any("\u3400" <= char <= "\u9fff" for char in full_text[offset:]):
+            cut = len(full_text) - self.PROMOTE_KEEP_CJK_CHARS
+        else:
+            spaces = [index for index, char in enumerate(full_text) if char == " " and index > offset]
+            if len(spaces) <= self.PROMOTE_KEEP_WORDS:
+                return
+            cut = spaces[-self.PROMOTE_KEEP_WORDS]
+        head = self._clean_leading_fragment(full_text[offset:cut].lstrip())
+        if cut <= offset or len(head.replace(" ", "")) < 2:
+            return
+        self._append_result_chunk(results, head, base_time_ms)
+        self._promoted_len = cut
+        self._promoted_text = full_text[:cut]
+        self._display_offset = cut
+        self._display_offset_text = full_text[:cut]
+        self._reset_display_stable()
+        # The partial itself carries on: its remaining tail is shown and may still become a final of its own.
 
     def _find_promoted_offset(self, cumulative: str, for_display: bool = False) -> int:
         """Find where new (unpromoted) text begins in the cumulative string.
@@ -4094,7 +4242,10 @@ class AppleSttTranscriber:
         # Snap to word boundary: if we landed mid-word, scan forward to
         # the next whitespace so delta never starts with a partial word
         # like "rst" or "ersation".
-        if raw_offset < len(cumulative) and raw_offset > 0 and cumulative[raw_offset - 1] != ' ':
+        # Chinese has no spaces, so any offset is a word boundary: scanning on for a space would run to the end of the text
+        # and leave nothing to promote until the recognition task restarts.
+        if raw_offset < len(cumulative) and raw_offset > 0 and cumulative[raw_offset - 1] != ' ' \
+                and not (_is_cjk_char(cumulative[raw_offset - 1]) or _is_cjk_char(cumulative[raw_offset])):
             # Check if the character at offset is not a space — we're mid-word
             if cumulative[raw_offset] not in (' ', ',', '.', '!', '?'):
                 next_space = cumulative.find(' ', raw_offset)
@@ -4131,7 +4282,8 @@ class AppleSttTranscriber:
                 if idx >= 0:
                     off = idx + len(anchor)
                     # Snap to word boundary
-                    if off < len(cumulative) and off > 0 and cumulative[off - 1] != ' ':
+                    if off < len(cumulative) and off > 0 and cumulative[off - 1] != ' ' \
+                            and not (_is_cjk_char(cumulative[off - 1]) or _is_cjk_char(cumulative[off])):
                         if cumulative[off] not in (' ', ',', '.', '!', '?'):
                             ns = cumulative.find(' ', off)
                             off = ns + 1 if ns >= 0 else len(cumulative)
@@ -4354,7 +4506,7 @@ class AppleSttTranscriber:
                 final_text = normalize_text(event.get("text", ""))
                 trace_debug(
                     f"apple_stt_raw_final session={_emit_context['sessionId']} "
-                    f"words={count_words(final_text)} text={final_text[:120]!r}"
+                    f"words={count_words(final_text)} text={private_text(final_text)}"
                 )
                 if is_dictation_mode and final_text and len(final_text.replace(" ", "")) >= 2:
                     delta = self._build_residual_delta(final_text)
@@ -4406,10 +4558,12 @@ class AppleSttTranscriber:
                 latest_partial_text = ""
             elif event_type == "partial":
                 latest_partial_text = normalize_text(event.get("text", ""))
-                trace_debug(
-                    f"apple_stt_raw_partial session={_emit_context['sessionId']} "
-                    f"words={count_words(latest_partial_text)} text={latest_partial_text[:120]!r}"
-                )
+                # One line per partial is too much for everyday use.
+                if trace_content_enabled():
+                    trace_debug(
+                        f"apple_stt_raw_partial session={_emit_context['sessionId']} "
+                        f"words={count_words(latest_partial_text)} text={private_text(latest_partial_text)}"
+                    )
             elif event_type == "error":
                 emit({
                     "type": "error",
@@ -4456,6 +4610,7 @@ class AppleSttTranscriber:
                     "sourceText": delta,
                     "startedAtMs": base_time_ms,
                     "updatedAtMs": now_ms(),
+                    **({"source": self.partial_source} if self.partial_source else {}),
                 })
 
         # Promote stable partial → final for translation.
@@ -4486,6 +4641,9 @@ class AppleSttTranscriber:
                 # Long silence fallback — promote whatever we have
                 should_promote = True
 
+            if (not should_promote and delta and _emit_context["mode"] != "dictation"
+                    and (delta_units >= self.MAX_UNPROMOTED_CJK_CHARS or delta_words >= self.MAX_UNPROMOTED_WORDS)):
+                self._promote_head_of_long_partial(results, full_text, offset, base_time_ms)
             if should_promote and delta and len(delta.replace(" ", "")) >= 2:
                 self._append_result_chunk(results, delta, base_time_ms)
                 self._promoted_len = len(full_text)
@@ -4509,7 +4667,9 @@ class SidecarApp:
         self.capture: AudioCapture | None = None
         self.transcriber: SenseVoiceTranscriber     | AppleSttTranscriber | None = None
         self.translator: TranslationProvider | None = None
+        self.translator_sources: list[str] | None = None
         self.opencc_s2t = OpenCC("s2t")
+        self.recognition_error_reported = False
         self.dictation_parts: list[str | DictationFragment] = []
         self.dictation_started_at_ms = 0
         self._dictation_final_session_id = ""
@@ -4517,8 +4677,8 @@ class SidecarApp:
         self.dictation_max_input_level = 0.0
         self.dictation_audio_buffer: list[np.ndarray] = []
         self.translation_queue: queue.Queue[tuple[TranscriptChunk | MeetingChunk, SessionConfig]] = queue.Queue()
-        self.meeting_mic_transcriber: SenseVoiceTranscriber | BreezeAsrMeetingTranscriber     | AppleSttTranscriber | None = None
-        self.meeting_system_transcriber: SenseVoiceTranscriber | BreezeAsrMeetingTranscriber     | AppleSttTranscriber | None = None
+        self.meeting_mic_transcriber: SenseVoiceTranscriber | AppleSttTranscriber | None = None
+        self.meeting_system_transcriber: SenseVoiceTranscriber | AppleSttTranscriber | None = None
         self.meeting_samples_fed = {"microphone": 0, "system": 0}
         self.meeting_turn_counter = 0
         self.meeting_last_turn_id = ""
@@ -4544,6 +4704,10 @@ class SidecarApp:
         self._last_metrics_emitted_at_ms = 0
         self.translation_worker = threading.Thread(target=self._translation_loop, daemon=True)
         self.translation_worker.start()
+        self._release_lock = threading.Lock()
+        self._waiting_capture: tuple[threading.Event, AudioCapture] | None = None
+        self._preload_lock = threading.Lock()
+        self._preload_generation = 0
 
     def _close_meeting_audio_writers(self) -> None:
         for writer in self.meeting_audio_writers.values():
@@ -4680,15 +4844,48 @@ class SidecarApp:
             "queueDepth": self.capture.queue.qsize(),
         })
 
+    def _read_commands(self, commands: queue.Queue) -> None:
+        """Reads stdin on its own thread so that letting go of the key is noticed while a model is still loading.
+        Every command is still carried out in order by the main thread; the only thing done here is to stop listening."""
+        released: threading.Event | None = None
+        try:
+            for line in sys.stdin:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    message = json.loads(line)
+                except json.JSONDecodeError:
+                    commands.put((None,))
+                    continue
+                if message.get("command") == "start_session":
+                    released = threading.Event()
+                    message.setdefault("payload", {})["releaseSignal"] = released
+                elif message.get("command") == "stop_session" and released is not None:
+                    released.set()
+                    self._stop_listening(released)
+                commands.put((message,))
+        finally:
+            commands.put(None)
+
+    def _stop_listening(self, released: threading.Event) -> None:
+        """Stops the dictation capture that is waiting for its recogniser; what it has heard so far stays queued."""
+        with self._release_lock:
+            if self._waiting_capture is None or self._waiting_capture[0] is not released:
+                return
+            capture, self._waiting_capture = self._waiting_capture[1], None
+            try:
+                capture.stop()
+            except Exception as error:
+                trace_debug(f"early capture stop failed error={error}")
+
     def run(self) -> int:
         emit({"type": "session_state", "state": "idle"})
-        for line in sys.stdin:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                message = json.loads(line)
-            except json.JSONDecodeError:
+        commands: queue.Queue = queue.Queue()
+        threading.Thread(target=self._read_commands, args=(commands,), name="command-reader", daemon=True).start()
+        while (entry := commands.get()) is not None:
+            message = entry[0]
+            if message is None:
                 emit({"type": "error", "code": "invalid_json", "message": "Command must be valid JSON", "recoverable": True})
                 continue
 
@@ -4704,12 +4901,77 @@ class SidecarApp:
                 self.set_meeting_paused(False, payload)
             elif command == "stop_session":
                 self.stop_session()
+                setting = getattr(self, "warm_mic_setting", None)
+                if setting is not None and not AUDIO_HUNG.is_set():
+                    self.set_warm_mic(setting)  # the session may have closed it, or changed it
+            elif command == "set_warm_mic":
+                self.set_warm_mic(payload)
+            elif command == "preload_model":
+                self.preload_model(payload)
             elif command == "ping":
                 emit({"type": "metrics", "inputLevel": 0, "processingLagMs": 0, "queueDepth": 0})
             else:
                 emit({"type": "error", "code": "unknown_command", "message": f"Unsupported command: {command}", "recoverable": True})
+            if AUDIO_HUNG.is_set():
+                # Everything captured has been delivered. Only ending the process releases the microphone.
+                sys.stdout.flush()
+                os._exit(AUDIO_HUNG_EXIT_CODE)
         self.stop_session()
+        preload = getattr(self, "preload_thread", None)
+        if preload is not None:
+            preload.join(timeout=30)  # exiting under a half-built native model can crash
         return 0
+
+    def preload_model(self, payload: dict[str, Any]) -> None:
+        """Loads the dictation model on its own thread, so the first press after app start does not wait for it.
+        A press that arrives meanwhile waits on the same model lock, and the idle release applies as usual.
+        Loads run one at a time, only the latest choice is loaded, and the models of other engines are let go first."""
+        self.preload_thread = None
+        self._preload_generation += 1
+        generation = self._preload_generation
+        stt_model = str(payload.get("sttModel", ""))
+        if self.active or _dictation_model_to_load(stt_model) is None:
+            return
+
+        def load() -> None:
+            started = now_ms()
+            try:
+                with self._preload_lock:
+                    if generation != self._preload_generation:
+                        return
+                    release_other_dictation_models(stt_model)
+                    model = _dictation_model_to_load(stt_model)
+                    if model is None or model[0]:
+                        return
+                    model[1]()
+                    trace_debug(f"preload done ms={now_ms() - started}")
+            except Exception as error:  # the next press tries again and reports it
+                trace_debug(f"preload failed error={error}")
+
+        self.preload_thread = threading.Thread(target=load, name="model-preload", daemon=True)
+        self.preload_thread.start()
+
+    def set_warm_mic(self, payload: dict[str, Any]) -> None:
+        """Turns the always-open dictation microphone on or off. A failure only means dictation opens the mic per press."""
+        self.warm_mic_setting = payload
+        WARM_MIC.wanted = bool(payload.get("enabled"))
+        # Changing it re-initialises PortAudio, which would cut a running recording: applied when the session ends.
+        # Only closing is safe meanwhile, unless a dictation is recording through this very stream; that one closes it
+        # when it lets go (AudioCapture.stop).
+        if self.active:
+            if not payload.get("enabled") and not getattr(self.capture, "_warm_attached", False):
+                WARM_MIC.stop()
+            return
+        try:
+            if not payload.get("enabled"):
+                WARM_MIC.stop()
+                return
+            device_id = str(payload.get("deviceId") or SYSTEM_DEFAULT_DEVICE_ID)
+            WARM_MIC.start(None if device_id == DISABLED_DEVICE_ID else resolve_device(device_id, require_input=True),
+                           device_id == SYSTEM_DEFAULT_DEVICE_ID)
+        except Exception as error:
+            WARM_MIC.stop()
+            emit({"type": "info", "message": f"Warm microphone unavailable, dictation opens it on demand: {error}"})
 
     def start_session(self, payload: dict[str, Any]) -> None:
         trace_debug(f"start_session enter active={self.active} payload_session={payload.get('sessionId', '')}")
@@ -4799,21 +5061,40 @@ class SidecarApp:
             sck_pipe = str(payload.get("sckPipePath", "")) or None
             sck_sr = int(payload.get("sckSampleRate", 48000))
             self.capture = AudioCapture(self.config.device_id, self.config.chunk_ms, self.config.output_device_id,
-                                        sck_pipe_path=sck_pipe, sck_sample_rate=sck_sr)
+                                        sck_pipe_path=sck_pipe, sck_sample_rate=sck_sr,
+                                        use_warm_mic=self.config.mode == "dictation")
             self.capture.start()
+            released = payload.get("releaseSignal")
+            if self.config.mode == "dictation" and released is not None:
+                with self._release_lock:
+                    self._waiting_capture = (released, self.capture)
+                if released.is_set():  # let go while the microphone was still opening
+                    self._stop_listening(released)
             if self.config.mode == "dictation":
-                emit(build_dictation_state_event("recording", "Dictation session started"))
+                model = _dictation_model_to_load(self.config.stt_model)
+                loading = model is not None and not model[0]
+                emit(build_dictation_state_event("recording", "model_loading" if loading else "Dictation session started"))
                 trace_debug(f"dictation recording session={self.config.session_id}")
             if self.config.mode == "meeting":
                 self.transcriber = None
                 if self.config.meeting_source_mode in {"microphone", "dual"}:
                     self.meeting_mic_transcriber = get_streaming_transcriber(self.config, announce=False)
+                    if isinstance(self.meeting_mic_transcriber, AppleSttTranscriber):
+                        self.meeting_mic_transcriber.partial_source = "microphone"
                 if self.config.meeting_source_mode in {"system-audio", "dual"}:
                     self.meeting_system_transcriber = get_streaming_transcriber(self.config, announce=False)
+                    if isinstance(self.meeting_system_transcriber, AppleSttTranscriber):
+                        self.meeting_system_transcriber.partial_source = "system"
             else:
                 self.transcriber = get_streaming_transcriber(self.config)
+            self._remember_scripts()
             self._sync_translator()
+            with self._release_lock:  # from here on stop_session is handled promptly and stops the capture itself
+                self._waiting_capture = None
         except Exception as error:
+            with self._release_lock:
+                self._waiting_capture = None
+            trace_debug(f"session_start_failed\n{traceback.format_exc()}")
             emit({"type": "error", "code": "session_start_failed", "message": str(error), "recoverable": True})
             self.active = False
             if self.capture is not None:
@@ -4854,11 +5135,13 @@ class SidecarApp:
         if self.config.translate_model in {"disabled", "off", "none"}:
             self.translator = None
             return
-        if self.translator is not None:
+        sources = ["en", "zh-Hant", "zh-Hans"] if zh_en_only(self.config) else None
+        # The translator outlives a session, so one prepared for another engine's languages is replaced.
+        if self.translator is not None and self.translator_sources == sources:
             return
         try:
-            self.translator = AppleTranslationProvider(
-                source_languages=["en", "zh-Hant", "zh-Hans"] if self.config.stt_model == "breeze-asr-25" else None)
+            self.translator = AppleTranslationProvider(source_languages=sources)
+            self.translator_sources = sources
         except Exception as error:
             emit({"type": "error", "code": "translation_failed", "message": str(error), "recoverable": True})
             self.translator = None
@@ -4882,25 +5165,15 @@ class SidecarApp:
             self.config.partial_stable_ms = int(payload.get("partialStableMs", self.config.partial_stable_ms))
             if self.config.mode == "meeting":
                 if isinstance(self.meeting_mic_transcriber, SenseVoiceTranscriber):
-                    next_transcriber = SenseVoiceTranscriber(min_silence_duration=self.config.partial_stable_ms / 1000.0)
+                    next_transcriber = SenseVoiceTranscriber(
+                        min_silence_duration=self.config.partial_stable_ms / 1000.0,
+                        **_recognizer_of(self.meeting_mic_transcriber))
                     next_transcriber._segment_counter = self.meeting_mic_transcriber._segment_counter
                     self.meeting_mic_transcriber = next_transcriber
                 if isinstance(self.meeting_system_transcriber, SenseVoiceTranscriber):
-                    next_transcriber = SenseVoiceTranscriber(min_silence_duration=self.config.partial_stable_ms / 1000.0)
-                    next_transcriber._segment_counter = self.meeting_system_transcriber._segment_counter
-                    self.meeting_system_transcriber = next_transcriber
-                if isinstance(self.meeting_mic_transcriber, BreezeAsrMeetingTranscriber):
-                    next_transcriber = BreezeAsrMeetingTranscriber(
-                        source_lang=self.config.source_lang,
+                    next_transcriber = SenseVoiceTranscriber(
                         min_silence_duration=self.config.partial_stable_ms / 1000.0,
-                    )
-                    next_transcriber._segment_counter = self.meeting_mic_transcriber._segment_counter
-                    self.meeting_mic_transcriber = next_transcriber
-                if isinstance(self.meeting_system_transcriber, BreezeAsrMeetingTranscriber):
-                    next_transcriber = BreezeAsrMeetingTranscriber(
-                        source_lang=self.config.source_lang,
-                        min_silence_duration=self.config.partial_stable_ms / 1000.0,
-                    )
+                        **_recognizer_of(self.meeting_system_transcriber))
                     next_transcriber._segment_counter = self.meeting_system_transcriber._segment_counter
                     self.meeting_system_transcriber = next_transcriber
         emit({
@@ -4954,6 +5227,8 @@ class SidecarApp:
                 self.capture.stop()
             except Exception as error:
                 trace_debug(f"stop_session capture stop failed error={error}")
+            # The app's short deadline is for the microphone only; recognising a long take may follow.
+            emit({"type": "capture_stopped"})
         self.stop_event.set()
         if self.thread and self.thread.is_alive():
             self.thread.join(timeout=STOP_CONSUMER_JOIN_SECONDS if stream_mode else 1.5)
@@ -5011,18 +5286,18 @@ class SidecarApp:
                     transcribe_buffer = getattr(self.transcriber, "transcribe_buffer", None)
                     if callable(transcribe_buffer) and buffered_audio is not None:
                         batch_detail = "Running batch transcription..."
-                        if self.config.stt_model == "breeze-asr-25":
-                            batch_detail = "Running Breeze ASR 25 batch..."
-                        elif self.config.stt_model == "groq-whisper":
+                        if self.config.stt_model == "groq-whisper":
                             batch_detail = "Running Groq Whisper cloud transcription..."
                         emit(build_dictation_state_event("processing", batch_detail))
                         fallback_chunks = transcribe_buffer(buffered_audio, self.dictation_started_at_ms or now_ms())
                         for chunk in fallback_chunks:
                             self._emit_final_chunk(chunk)
             except Exception as batch_error:
-                trace_debug(f"MLX batch fallback fatal error: {batch_error}")
+                trace_debug(f"batch fallback fatal error: {batch_error}")
 
             if self.dictation_audio_buffer:
+                captured = sum(block.size for block in self.dictation_audio_buffer)
+                trace_debug(f"dictation captured_ms={captured * 1000 // SAMPLE_RATE}")  # length only, to check where listening ended
                 maybe_save_dictation_debug_audio(
                     self.config.session_id,
                     np.concatenate(self.dictation_audio_buffer).astype(np.float32),
@@ -5045,7 +5320,7 @@ class SidecarApp:
                         self.config.source_lang.lower() in {"zh-tw", "zh-hant"}
                         or self.config.target_lang.lower() in {"zh-tw", "zh-hant"}
                     ),
-                    opencc_s2t=self.opencc_s2t,
+                    opencc_s2t=types.SimpleNamespace(convert=self._convert_s2t),
                     rewrite_mode=self.config.dictation_rewrite_mode,
                     source_lang=self.config.source_lang,
                     output_style=self.config.dictation_output_style,
@@ -5164,8 +5439,37 @@ class SidecarApp:
             return False
         return True
 
-    def _convert_s2t(self, text: str) -> str:
-        return self.opencc_s2t.convert(text)
+    def _remember_scripts(self) -> None:
+        """Which script each source's recogniser writes, taken while it exists: text can still be converted after the
+        recognisers have been released."""
+        transcribers = [
+            (source, transcriber)
+            for source, transcriber in (("", self.transcriber), ("microphone", self.meeting_mic_transcriber),
+                                        ("system", self.meeting_system_transcriber))
+            if transcriber is not None
+        ]
+        self._writes_simplified = {source: not recognizer_writes_traditional(t) for source, t in transcribers}
+        # TEA-ASR converts inside its own session, whatever the language settings are.
+        self._already_converted = {
+            source for source, t in transcribers if isinstance(getattr(t, "recognizer", None), TeaAsrSession)
+        }
+
+    def _convert_s2t(self, text: str, source: str = "") -> str:
+        if source in getattr(self, "_already_converted", set()):
+            return text
+        simplified = getattr(self, "_writes_simplified", {}).get(source, True)
+        return convert_recognized(text, simplified_source=simplified, legacy=self.opencc_s2t)
+
+    def _display_text(self, chunk: TranscriptChunk, source: str = "") -> str:
+        """The chunk's text converted to Traditional if the language settings ask for it. Done once: later emissions of
+        the same chunk (with its translation) repeat what was shown, whatever is running by then."""
+        if chunk.display_text is None:
+            text = chunk.source_text
+            if self.config is not None and contains_cjk(text) and wants_traditional(
+                    self.config.source_lang, self.config.target_lang):
+                text = self._convert_s2t(text, source)
+            chunk.display_text = text
+        return chunk.display_text
 
 
 
@@ -5427,20 +5731,11 @@ class SidecarApp:
         return next_turn_id
 
     def _emit_meeting_chunk(self, meeting_chunk: MeetingChunk, translated_text: str = "") -> None:
-        source_text = meeting_chunk.chunk.source_text
         emitted_segment_id = make_meeting_segment_id(meeting_chunk.source, meeting_chunk.chunk.segment_id)
-        if self.config is not None and contains_cjk(source_text) and (
-            self.config.source_lang.lower() in {"zh-tw", "zh-hant"}
-            or self.config.target_lang.lower() in {"zh-tw", "zh-hant"}
-            or prefers_traditional_chinese(
-                self.config.source_lang,
-                self.config.target_lang,
-                meeting_chunk.chunk.detected_lang,
-            )
-        ):
-            source_text = self._convert_s2t(source_text)
+        source_text = self._display_text(meeting_chunk.chunk, meeting_chunk.source)
         if translated_text and self.config is not None and self.config.target_lang.lower() in {"zh-tw", "zh-hant"}:
-            translated_text = self._convert_s2t(translated_text)
+            # The translator, not the recogniser, wrote this.
+            translated_text = convert_recognized(translated_text, simplified_source=False, legacy=self.opencc_s2t)
         relabel = self.meeting_relabels.get(emitted_segment_id)
         emit({
             "type": "meeting_caption",
@@ -5468,28 +5763,22 @@ class SidecarApp:
             self._meeting_dictionary_cache = meeting_dictionary_entries(text)
         return self._meeting_dictionary_cache
 
-    def _correct_meeting_chunk(self, chunk: TranscriptChunk) -> TranscriptChunk:
+    def _correct_meeting_chunk(self, chunk: TranscriptChunk, source: str = "") -> TranscriptChunk:
         """Apply the personal dictionary to meeting text. It runs after the Simplified-to-Traditional conversion because the
-        entries are written in Traditional Chinese, and before the echo check, translation, saving and insights."""
+        entries are written in Traditional Chinese, and before the echo check, translation, saving and insights. What an
+        entry writes is the user's own spelling, so corrected text is not converted again."""
         entries = self._meeting_dictionary()
         if not entries or not chunk.source_text:
             return chunk
-        text = chunk.source_text
-        if contains_cjk(text) and self.config is not None and (
-            self.config.source_lang.lower() in {"zh-tw", "zh-hant"}
-            or self.config.target_lang.lower() in {"zh-tw", "zh-hant"}
-            or prefers_traditional_chinese(self.config.source_lang, self.config.target_lang, chunk.detected_lang)
-        ):
-            text = self._convert_s2t(text)
-        corrected, matched = apply_dictation_dictionary(text, entries)
+        corrected, matched = apply_dictation_dictionary(self._display_text(chunk, source), entries)
         if not matched or not corrected:
             return chunk
-        trace_debug(f"meeting dictionary corrections={matched}")
-        return dataclasses.replace(chunk, source_text=corrected)
+        trace_debug(f"meeting dictionary corrections={private_texts(matched)}")
+        return dataclasses.replace(chunk, source_text=corrected, display_text=corrected)
 
     def _emit_chunk_from_source(self, chunk: TranscriptChunk, source: str, audio: np.ndarray | None = None) -> None:
         # Both sources are corrected before the echo-duplicate check so microphone and system text stay comparable.
-        chunk = self._correct_meeting_chunk(chunk)
+        chunk = self._correct_meeting_chunk(chunk, source)
         speaker_id, speaker_label = self._build_meeting_label(source)
         speaker_index = self._meeting_speaker_index(source, chunk)
         if speaker_index > 0:
@@ -5507,7 +5796,7 @@ class SidecarApp:
             if self._should_skip_meeting_microphone_duplicate(chunk, speaker_kind):
                 trace_debug(
                     f"meeting duplicate microphone chunk skipped session={self.config.session_id if self.config else 'none'} "
-                    f"speaker_kind={speaker_kind} text={normalize_text(chunk.source_text)[:120]!r}"
+                    f"speaker_kind={speaker_kind} text={private_text(normalize_text(chunk.source_text))}"
                 )
                 return
         meeting_chunk = MeetingChunk(
@@ -5552,7 +5841,7 @@ class SidecarApp:
         elif not isinstance(transcriber, AppleSttTranscriber):
             return
         started_at = now_ms()
-        chunks = transcriber.feed_audio(incoming, base_time_ms)
+        chunks = self._feed_audio_reporting_errors(transcriber, incoming, base_time_ms)
         inference_ms = now_ms() - started_at
         for chunk in chunks:
             self._emit_chunk_from_source(chunk, source, incoming if incoming.size > 0 else None)
@@ -5587,9 +5876,8 @@ class SidecarApp:
     def _emit_final_chunk(self, chunk: TranscriptChunk) -> None:
         if self.transcriber is not None:
             self.transcriber.finalized_ids.add(chunk.segment_id)
-        source_text = chunk.source_text
         if self.config is not None and self.config.mode == "dictation":
-            normalized = normalize_text(source_text)
+            normalized = normalize_text(chunk.source_text)
             if normalized:
                 append_dictation_fragment(
                     self.dictation_parts,
@@ -5600,18 +5888,8 @@ class SidecarApp:
                 self.dictation_last_update_ms = now_ms()
                 emit(build_dictation_state_event("capturing", f"Buffered {chunk.segment_id}"))
             return
-        # Convert simplified Chinese to traditional if needed
-        if self.config is not None and contains_cjk(source_text) and (
-            self.config.source_lang.lower() in {"zh-tw", "zh-hant"}
-            or self.config.target_lang.lower() in {"zh-tw", "zh-hant"}
-            or prefers_traditional_chinese(
-                self.config.source_lang,
-                self.config.target_lang,
-                chunk.detected_lang,
-            )
-        ):
-            source_text = self._convert_s2t(source_text)
-        print(f"[sidecar] final_caption id={chunk.segment_id} lang={chunk.detected_lang} text={source_text[:60]}", file=sys.stderr)
+        source_text = self._display_text(chunk)
+        print(f"[sidecar] final_caption id={chunk.segment_id} lang={chunk.detected_lang} text={private_text(source_text, 60)}", file=sys.stderr)
         emit({
             "type": "final_caption",
             "mode": chunk.mode,
@@ -5663,8 +5941,25 @@ class SidecarApp:
                 self._feed_meeting_transcriber(source, incoming, transcriber, session_start_ms)
 
 
+    def _feed_audio_reporting_errors(self, transcriber: Any, incoming: np.ndarray, base_time_ms: int) -> list:
+        """An unexpected failure (running out of memory, say) used to end the stream thread without a word. Keep the
+        thread and tell the user once per session; a broken pipeline would otherwise report every 25 ms."""
+        try:
+            return transcriber.feed_audio(incoming, base_time_ms)
+        except Exception as error:
+            if not self.recognition_error_reported:
+                self.recognition_error_reported = True
+                trace_debug(f"recognition_failed\n{traceback.format_exc()}")
+                # MemoryError and friends carry no text, so the class name always goes in.
+                detail = f"{type(error).__name__}: {error}" if str(error) else type(error).__name__
+                summary = ("有一段語音沒有辨識到，文字可能不完整" if self.config is not None and self.config.mode == "dictation"
+                           else "語音辨識出錯")
+                emit({"type": "error", "code": "recognition_failed", "message": f"{summary}（{detail}）", "recoverable": True})
+            return []
+
     def _stream_loop(self) -> None:
         assert self.config is not None
+        self.recognition_error_reported = False
         if self.config.mode == "meeting":
             self._run_meeting_stream_loop()
             return
@@ -5690,7 +5985,7 @@ class SidecarApp:
 
             # Feed audio to VAD + STT (or pipe to Apple STT subprocess)
             started_at = now_ms()
-            chunks = transcriber.feed_audio(incoming, base_time_ms)
+            chunks = self._feed_audio_reporting_errors(transcriber, incoming, base_time_ms)
             inference_ms = now_ms() - started_at
 
             for chunk in chunks:
@@ -5756,17 +6051,17 @@ class SidecarApp:
                 # so Apple STT (detected_lang="en") translates en→zh-TW
                 # even when config.source_lang is "zh" (default).
                 first_chunk = batch[0][0].chunk if isinstance(batch[0][0], MeetingChunk) else batch[0][0]
-                effective_source = "auto" if config.stt_model == "breeze-asr-25" else first_chunk.detected_lang or config.source_lang
+                effective_source = "auto" if zh_en_only(config) else first_chunk.detected_lang or config.source_lang
                 if effective_source in {"", "auto"}:
                     effective_source = "auto"
                 texts = [(item[0].chunk if isinstance(item[0], MeetingChunk) else item[0]).source_text for item in batch]
-                print(f"[translate] {effective_source}→{config.target_lang} texts={texts}", file=sys.stderr)
+                print(f"[translate] {effective_source}→{config.target_lang} texts={private_texts(texts)}", file=sys.stderr)
                 translated_items = self.translator.translate_many(
                     texts,
                     effective_source,
                     config.target_lang,
                 )
-                print(f"[translate] results={translated_items}", file=sys.stderr)
+                print(f"[translate] results={private_texts(translated_items)}", file=sys.stderr)
                 for index, (translated_chunk, _) in enumerate(batch):
                     translated = translated_items[index] if index < len(translated_items) else ""
                     if isinstance(translated_chunk, MeetingChunk):
@@ -5777,7 +6072,8 @@ class SidecarApp:
                             "mode": translated_chunk.mode,
                             "sessionId": translated_chunk.session_id,
                             "segmentId": translated_chunk.segment_id,
-                            "sourceText": translated_chunk.source_text,
+                            "sourceText": (translated_chunk.source_text if translated_chunk.display_text is None
+                                           else translated_chunk.display_text),
                             "translatedText": translated,
                             "startedAtMs": translated_chunk.started_at_ms,
                             "endedAtMs": translated_chunk.ended_at_ms,
@@ -5785,6 +6081,7 @@ class SidecarApp:
                             "confidence": translated_chunk.confidence,
                         })
             except Exception as error:
+                trace_debug(f"translation_failed\n{traceback.format_exc()}")
                 emit({
                     "type": "error",
                     "mode": config.mode,
@@ -5803,57 +6100,144 @@ def _apply_model_dir(model_dir: str) -> None:
 
 
 
-def run_breeze_asr_download() -> int:
+def split_long_vad_segment(segment: "VadSegment", max_seconds: float, search_seconds: float = 6.0) -> list["VadSegment"]:
+    """Cuts a segment longer than the recognizer reads well (Whisper-family: 30 s a window) at its quietest moment.
+
+    The sherpa-onnx detector lets a segment run past its limit (a continuous 65 s speaker came back whole), and the cut
+    is looked for in the last `search_seconds` before the limit so it lands in a pause instead of in a word.
+    """
+    limit = int(max_seconds * SAMPLE_RATE)
+    total = segment.samples.size
+    if total <= limit + 4 * SAMPLE_RATE:
+        return [segment]
+    pre_roll = max(0, total - segment.speech_samples)
+    frame = SAMPLE_RATE // 10
+    pieces: list[VadSegment] = []
+    position = 0
+    while total - position > limit + 4 * SAMPLE_RATE:
+        low = position + limit - int(search_seconds * SAMPLE_RATE)
+        high = position + limit
+        window = segment.samples[low:high]
+        frames = window[: (window.size // frame) * frame].reshape(-1, frame)
+        energy = np.sqrt(np.mean(np.square(frames.astype(np.float64)), axis=1)) if frames.size else np.zeros(1)
+        cut = low + int(np.argmin(energy)) * frame + frame // 2
+        pieces.append(_vad_piece(segment, position, cut, pre_roll, first=not pieces))
+        position = cut
+    pieces.append(_vad_piece(segment, position, total, pre_roll, first=not pieces))
+    return pieces
+
+
+def _vad_piece(segment: "VadSegment", begin: int, end: int, pre_roll: int, first: bool) -> "VadSegment":
+    start_ms = segment.start_ms if first else segment.start_ms + int((begin - pre_roll) * 1000 / SAMPLE_RATE)
+    stop_ms = segment.end_ms if end >= segment.samples.size else segment.start_ms + int((end - pre_roll) * 1000 / SAMPLE_RATE)
+    speech = end - begin - (pre_roll if first else 0)
+    return VadSegment(samples=segment.samples[begin:end], speech_samples=max(0, speech), start_ms=start_ms, end_ms=stop_ms)
+
+
+class CapSegmentLength:
+    """Wraps a segmenter so no segment it hands on is longer than `max_seconds` (plus a short tail)."""
+
+    def __init__(self, inner, max_seconds: float) -> None:
+        self.inner = inner
+        self.max_seconds = max_seconds
+
+    def _cap(self, segments: list["VadSegment"]) -> list["VadSegment"]:
+        return [piece for segment in segments for piece in split_long_vad_segment(segment, self.max_seconds)]
+
+    def feed(self, samples: np.ndarray, base_time_ms: int) -> list["VadSegment"]:
+        return self._cap(self.inner.feed(samples, base_time_ms))
+
+    def flush(self) -> list["VadSegment"]:
+        return self._cap(self.inner.flush())
+
+
+def load_audio_16k(path: str) -> np.ndarray:
+    """A saved meeting recording (wav or m4a) as 16 kHz mono float32. ffmpeg when present, else macOS afconvert."""
+    ffmpeg = shutil.which("ffmpeg") or next((c for c in ("/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg") if os.path.exists(c)), None)
+    if ffmpeg:
+        result = subprocess.run([ffmpeg, "-v", "error", "-i", path, "-f", "f32le", "-ac", "1", "-ar", str(SAMPLE_RATE), "-"], capture_output=True)
+        if result.returncode != 0:
+            raise RuntimeError(f"ffmpeg could not read {path}: {result.stderr.decode('utf-8', 'replace')[-300:]}")
+        return np.frombuffer(result.stdout, dtype=np.float32).copy()
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        target = os.path.join(tmp, "audio.wav")
+        result = subprocess.run(["/usr/bin/afconvert", "-f", "WAVE", "-d", f"LEI16@{SAMPLE_RATE}", "-c", "1", path, target], capture_output=True)
+        if result.returncode != 0:
+            raise RuntimeError(f"afconvert could not read {path}: {result.stderr.decode('utf-8', 'replace')[-300:]}")
+        with wave.open(target, "rb") as reader:
+            frames = reader.readframes(reader.getnframes())
+        return np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+
+
+def run_retranscribe(audio_path: str, out_path: str, max_speech_seconds: float = 24.0, min_silence_seconds: float = 0.6,
+                     source_lang: str = "", target_lang: str = "", engine: str = "tea-asr") -> int:
+    """Offline pass over a saved meeting recording with TEA-ASR or Breeze (both Chinese and English only).
+
+    Writes one JSON line per segment (startMs/endMs are positions in the audio, 0 = its first sample) to OUT.partial and
+    renames it to OUT only when every segment is done, so an interrupted run never leaves a file that looks finished.
+    Meant to run as its own process: the live session keeps its own model and queue.
+    """
+    global MAX_SPEECH_SECONDS
+    import resource
+    started = time.time()
+    partial_path = out_path + ".partial"
     try:
-        from huggingface_hub import snapshot_download  # type: ignore
-        snapshot_download(repo_id=BREEZE_ASR_MODEL_ID, revision=BREEZE_ASR_MODEL_REVISION)
-        sys.stdout.write("READY\n")
+        load_model = {"tea-asr": get_tea_asr_model, "breeze-gguf": get_breeze_gguf_model}.get(engine)
+        if load_model is None:
+            raise RuntimeError(f"不支援的重轉引擎：{engine}")
+        audio = load_audio_16k(audio_path)
+        if audio.size < MIN_SPEECH_SAMPLES:
+            raise RuntimeError("音檔是空的或太短，沒有可重轉的內容")
+        # Offline there is no latency to protect, so long speech is cut later than live (Breeze, a Whisper model, reads 30 s a window).
+        limit = max(5.0, min(28.0, float(max_speech_seconds)))
+        try:
+            segmenter: VadSegmenter = ProbVadSegmenter(min_silence_seconds, end_pad_ms=VAD_END_PAD_MS, max_speech_seconds=limit)
+        except Exception as error:  # same fallback as make_vad_segmenter, with the limit set explicitly
+            trace_debug(f"Silero probability VAD unavailable for retranscribe, using sherpa-onnx VAD: {error}")
+            MAX_SPEECH_SECONDS = limit  # VadSegmenter reads the module value when it is built
+            segmenter = VadSegmenter(min_silence_seconds)
+        transcriber = SenseVoiceTranscriber(min_silence_duration=min_silence_seconds, session=load_model().new_session(None), segmenter=CapSegmentLength(segmenter, limit))
+        total = audio.size
+        count = 0
+        step = SAMPLE_RATE  # one second at a time
+        unconverted = types.SimpleNamespace(convert=lambda text: text)  # this pass converted nothing before
+        last_report = 0.0
+        with open(partial_path, "w", encoding="utf-8") as handle:
+            def write(chunks: list[TranscriptChunk]) -> None:
+                nonlocal count
+                for chunk in chunks:
+                    text = normalize_text(chunk.source_text)
+                    if engine != "tea-asr" and wants_traditional(source_lang, target_lang):
+                        text = convert_recognized(text, simplified_source=False, legacy=unconverted)
+                    if not text:
+                        continue
+                    handle.write(json.dumps({"startMs": int(chunk.started_at_ms), "endMs": int(chunk.ended_at_ms), "text": text, "lang": chunk.detected_lang}, ensure_ascii=False) + "\n")
+                    count += 1
+                handle.flush()
+            for offset in range(0, total, step):
+                write(transcriber.feed_audio(audio[offset:offset + step], int(offset * 1000 / SAMPLE_RATE)))
+                done = min(1.0, (offset + step) / max(1, total))
+                if done - last_report >= 0.02:
+                    sys.stderr.write(json.dumps({"progress": round(done, 3)}) + "\n"); sys.stderr.flush(); last_report = done
+            # A recording stops mid-sentence as often as not, and flush() alone adds too little silence to close a pause
+            # this long: without it the last sentence was lost.
+            tail = np.zeros(int((min_silence_seconds + 0.5) * SAMPLE_RATE), dtype=np.float32)
+            write(transcriber.feed_audio(tail, int(total * 1000 / SAMPLE_RATE)))
+            write(transcriber.flush(int(total * 1000 / SAMPLE_RATE)))
+        if count == 0:
+            raise RuntimeError("沒有辨識出任何語音")
+        os.replace(partial_path, out_path)
+        peak_mb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1024 * 1024)  # bytes on macOS
+        sys.stdout.write(json.dumps({"segments": count, "audioSeconds": round(total / SAMPLE_RATE, 1), "elapsedSeconds": round(time.time() - started, 1), "peakRssMb": round(peak_mb), "maxSpeechSeconds": limit, "segmenter": type(segmenter).__name__}) + "\n")
         sys.stdout.flush()
         return 0
     except Exception as error:
-        sys.stderr.write(f"BREEZE_DOWNLOAD_FAILED: {error}\n")
-        return 1
-
-
-def run_breeze_asr_probe() -> int:
-    try:
-        model_path = get_breeze_asr_model_path()
-        if not os.path.isfile(os.path.join(model_path, "config.json")):
-            raise RuntimeError("pinned Breeze model snapshot is missing")
-        import mlx.core as mx  # type: ignore
-        import mlx_whisper  # type: ignore # noqa: F401
-        mx.random.key(0)
-        sys.stdout.write("READY\n")
-        sys.stdout.flush()
-        return 0
-    except Exception as error:
-        sys.stderr.write(f"BREEZE_PROBE_FAILED: {error}\n")
-        return 1
-
-
-def run_breeze_asr_transcribe(audio_path: str, source_lang: str | None, initial_prompt: str = "") -> int:
-    try:
-        import mlx_whisper  # type: ignore
-        model_path = get_breeze_asr_model_path()
-        normalized_source = normalize_mlx_whisper_lang(source_lang or "auto")
-        kwargs: dict[str, Any] = {}
-        if normalized_source:
-            kwargs["language"] = normalized_source
-        normalized_prompt = normalize_text(initial_prompt)
-        if normalized_prompt:
-            kwargs["initial_prompt"] = normalized_prompt
-        result = mlx_whisper.transcribe(audio_path, path_or_hf_repo=model_path, **kwargs)
-        output_obj = {
-            "text": str(result.get("text", "")),
-            "language": str(result.get("language", normalized_source or "")),
-        }
-        sys.stdout.write("\nBREEZE_JSON_START\n")
-        sys.stdout.write(json.dumps(output_obj, ensure_ascii=False))
-        sys.stdout.write("\nBREEZE_JSON_END\n")
-        sys.stdout.flush()
-        return 0
-    except Exception as error:
-        sys.stderr.write(f"BREEZE_TRANSCRIBE_FAILED: {error}\n")
+        try:
+            os.unlink(partial_path)
+        except OSError:
+            pass
+        sys.stderr.write(f"RETRANSCRIBE_FAILED: {error}\n")
         return 1
 
 
@@ -5888,35 +6272,20 @@ def cli() -> int:
         sys.stderr.write("ERROR: --run-script requires a script path\n")
         return 1
 
-    if "--breeze-asr-download" in sys.argv:
-        return run_breeze_asr_download()
-
-    if "--breeze-asr-probe" in sys.argv:
-        return run_breeze_asr_probe()
-    
-    if "--breeze-asr-transcribe" in sys.argv:
-        audio_path = ""
-        source_lang = ""
-        initial_prompt = ""
-        for i, arg in enumerate(sys.argv):
-            if arg == "--audio-path" and i + 1 < len(sys.argv):
-                audio_path = sys.argv[i + 1]
-            if arg == "--source-lang" and i + 1 < len(sys.argv):
-                source_lang = sys.argv[i + 1]
-            if arg == "--initial-prompt" and i + 1 < len(sys.argv):
-                initial_prompt = sys.argv[i + 1]
-        if not audio_path:
-            sys.stderr.write("ERROR: --audio-path missing in Breeze ASR hot-path\n")
+    if "--retranscribe" in sys.argv:
+        values = {name: sys.argv[i + 1] for i, name in enumerate(sys.argv[:-1]) if name in ("--audio-path", "--out", "--max-speech-seconds", "--min-silence-seconds",
+                                                                           "--source-lang", "--target-lang", "--engine")}
+        if not values.get("--audio-path") or not values.get("--out"):
+            sys.stderr.write("ERROR: --retranscribe needs --audio-path and --out\n")
             return 1
-        return run_breeze_asr_transcribe(audio_path, source_lang, initial_prompt)
+        return run_retranscribe(values["--audio-path"], values["--out"], float(values.get("--max-speech-seconds", 24.0)), float(values.get("--min-silence-seconds", 0.6)),
+                                values.get("--source-lang", ""), values.get("--target-lang", ""), values.get("--engine", "tea-asr"))
+
     # -----------------------------------------------------------------------------
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--list-devices", action="store_true")
     parser.add_argument("--enroll-speaker", action="store_true")
-    parser.add_argument("--breeze-asr-download", action="store_true")
-    parser.add_argument("--breeze-asr-probe", action="store_true")
-    parser.add_argument("--breeze-asr-transcribe", action="store_true")
     parser.add_argument("--transcribe-probe", action="store_true")
     parser.add_argument("--transcribe-model", type=str, default="")
     parser.add_argument("--audio-path", type=str, default="")
