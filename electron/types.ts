@@ -136,6 +136,8 @@ export interface DictationFinalEvent extends SessionScopedEvent {
   literalTranscript: string;
   dictionaryText: string;
   finalText: string;
+  /** Local punctuation and number formatting of finalText, used when the take is not polished. */
+  localText?: string;
   initialPromptText?: string;
   matchedCorrections?: string[];
   rewriteBackend: 'disabled' | 'rules' | 'cloud-llm' | 'local-llm' | 'apple-intelligence';
@@ -323,6 +325,12 @@ export interface ErrorEvent extends SessionScopedEvent {
   recoverable: boolean;
 }
 
+/** Words recognised so far in a dictation that is still recording. Display only: never copied or pasted. */
+export interface DictationPartialEvent extends SessionScopedEvent {
+  type: 'dictation_partial';
+  text: string;
+}
+
 export type SidecarEvent =
   | PartialCaptionEvent
   | FinalCaptionEvent
@@ -330,6 +338,7 @@ export type SidecarEvent =
   | SessionStateEvent
   | DictationStateEvent
   | DictationFinalEvent
+  | DictationPartialEvent
   | MeetingCaptionEvent
   | MeetingSpeakersRelabeledEvent
   | SessionStoppedAckEvent
@@ -455,13 +464,14 @@ export interface ModelStatus {
   teaAsrRuntime: boolean;
   vad: boolean;
   speakerEmbedding: boolean;
+  punctuation: boolean;
   ffmpeg: boolean;
   ready: boolean;
   retired: RetiredModel[];
 }
 
 export interface ModelDownloadProgress {
-  stage: 'sensevoice' | 'breeze-gguf' | 'tea-asr' | 'vad' | 'speaker' | 'extracting';
+  stage: 'sensevoice' | 'breeze-gguf' | 'tea-asr' | 'vad' | 'speaker' | 'punctuation' | 'extracting';
   percent: number;
   downloadedMB: number;
   totalMB: number;

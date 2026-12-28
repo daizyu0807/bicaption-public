@@ -106,6 +106,47 @@ html:has(body.overlay-route), body.overlay-route, body.overlay-route #root { bac
   border-radius: 0;
 }
 
+/* The pill keeps its 56px at the bottom of the window; live words take the room above it. */
+.overlay-window-dictation {
+  justify-content: flex-end;
+}
+
+.overlay-window-dictation .dictation-float-shell {
+  flex: 0 0 56px;
+  height: 56px;
+}
+
+.dictation-preview {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  flex: 0 1 auto;
+  min-height: 0;
+  margin: 0 2px 6px;
+  padding: 8px 12px;
+  border-radius: 14px;
+  background: rgba(10, 14, 20, 0.9);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+/* Only the last three lines: the newest words are the ones being checked. */
+.dictation-preview p {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  max-height: 4.2em;
+  margin: 0;
+  overflow: hidden;
+  font-size: 0.86rem;
+  line-height: 1.4;
+  color: rgba(246, 239, 227, 0.72);
+  overflow-wrap: anywhere;
+}
+
+.dictation-preview-final p {
+  color: #f8f2e9;
+}
+
 .overlay-titlebar {
   display: flex;
   align-items: center;

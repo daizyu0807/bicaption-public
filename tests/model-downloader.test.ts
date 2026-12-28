@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { register } from 'node:module';
 import { tmpdir } from 'node:os';
 import { createServer } from 'node:http';
@@ -192,4 +192,13 @@ test('abort() ends a running download as cancelled, and the same model can then 
     server.closeAllConnections();
     server.close();
   }
+});
+
+test('the punctuation model lands where the sidecar looks for it', () => {
+  const downloader = readFileSync(new URL('../electron/model-downloader.ts', import.meta.url), 'utf8');
+  const sidecar = readFileSync(new URL('../python/dictation_local_fix.py', import.meta.url), 'utf8');
+  const dir = downloader.match(/PUNCT_MODEL_DIR = '([^']+)'/)?.[1];
+  assert.ok(dir && sidecar.includes(`PUNCT_MODEL_PATH = os.path.join("${dir}", "model.int8.onnx")`));
+  assert.match(downloader, /punctuation: \{[^}]*sha256: PUNCT_ARCHIVE_SHA256/);
+  assert.match(downloader, /downloadFile\(entry\.url!, archivePath, entry\.stage, entry\.sha256\)/);
 });

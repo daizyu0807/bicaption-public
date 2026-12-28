@@ -6,6 +6,8 @@ export interface DictationViewState {
   activeSessionId: string | null;
   detail: string | null;
   literalTranscript: string;
+  /** Provisional words shown while recording; the result is finalText. */
+  previewText: string;
   dictionaryText: string;
   finalText: string;
   initialPromptText: string;
@@ -31,6 +33,7 @@ export const initialDictationViewState: DictationViewState = {
   activeSessionId: null,
   detail: null,
   literalTranscript: '',
+  previewText: '',
   dictionaryText: '',
   finalText: '',
   initialPromptText: '',
@@ -65,6 +68,7 @@ export function reduceDictationEvent(state: DictationViewState, event: SidecarEv
           activeSessionId: event.sessionId,
           detail: event.detail ?? null,
           literalTranscript: '',
+          previewText: '',
           dictionaryText: '',
           finalText: '',
           initialPromptText: '',
@@ -102,6 +106,11 @@ export function reduceDictationEvent(state: DictationViewState, event: SidecarEv
         detail: event.detail ?? state.detail,
         modelLoading: event.state === 'recording' && event.detail === 'model_loading',
       };
+    case 'dictation_partial':
+      if (event.sessionId !== state.activeSessionId) {
+        return state;
+      }
+      return { ...state, previewText: event.text };
     case 'dictation_final':
       if (state.activeSessionId && event.sessionId !== state.activeSessionId) {
         return state;
@@ -216,6 +225,13 @@ function buildSteps(
   });
 }
 
+/** The words to show above the dictation pill: the provisional ones until the result is ready, then the result. */
+export function getDictationPreviewText(state: DictationViewState): string {
+  if (state.lastError || state.dictationState === 'error') return '';
+  if (state.dictationState === 'done') return state.previewText ? state.finalText.trim() : '';
+  return state.previewText;
+}
+
 /** Maps the dictation view state to the stage the user should see, so every wait has a visible reason. */
 export function getDictationProgress(
   state: DictationViewState,
@@ -248,7 +264,7 @@ export function getDictationProgress(
     || (state.activeSessionId && state.sessionState === 'connecting' && !['stopped', 'processing'].includes(state.dictationState))) {
     return {
       tone: 'live', stage: 'listening', title: '收音中',
-      detail: state.modelLoading ? '已在收音，可以先說' : '放開快捷鍵後開始辨識',
+      detail: state.previewText ? '放開快捷鍵後定稿' : state.modelLoading ? '已在收音，可以先說' : '放開快捷鍵後開始辨識',
       cancellable: true,
       steps: buildSteps(polishEnabled, stepIndex('listening')),
     };

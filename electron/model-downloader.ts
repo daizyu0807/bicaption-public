@@ -31,10 +31,17 @@ export const SPEAKER_MODEL_FILE = '3dspeaker_speech_campplus_sv_zh_en_16k-common
 const SPEAKER_MODEL_URL = 'https://huggingface.co/csukuangfj/speaker-embedding-models/resolve/main/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx';
 const SPEAKER_MODEL_SHA256 = 'aa3cfc16963a10586a9393f5035d6d6b57e98d358b347f80c2a30bf4f00ceba2';
 
+/** CT-Transformer zh/en punctuation as converted for sherpa-onnx (FunASR); the hash pins the archive that was checked.
+ *  The directory name is the one dictation_local_fix.py looks for. */
+const PUNCT_MODEL_DIR = 'sherpa-onnx-punct-ct-transformer-zh-en-vocab272727-2024-04-12-int8';
+const PUNCT_ARCHIVE_URL =
+  'https://github.com/k2-fsa/sherpa-onnx/releases/download/punctuation-models/sherpa-onnx-punct-ct-transformer-zh-en-vocab272727-2024-04-12-int8.tar.bz2';
+const PUNCT_ARCHIVE_SHA256 = 'c0d5aa5f8eeb686032345e180bedf39319dc2e0556781c6264bcadba8328a6e1';
+
 export type { ModelStatus, RetiredModel } from './types.js';
 
 export interface ModelDownloadProgress {
-  stage: 'sensevoice' | 'breeze-gguf' | 'tea-asr' | 'vad' | 'speaker' | 'extracting';
+  stage: 'sensevoice' | 'breeze-gguf' | 'tea-asr' | 'vad' | 'speaker' | 'punctuation' | 'extracting';
   percent: number;
   downloadedMB: number;
   totalMB: number;
@@ -96,6 +103,7 @@ export class ModelDownloader extends EventEmitter {
     const teaAsr = teaAsrRuntime && existsSync(join(this.pythonDir, TEA_ASR_MODEL_FILE));
     const vad = existsSync(join(this.pythonDir, VAD_MODEL_FILE));
     const speakerEmbedding = existsSync(join(this.pythonDir, SPEAKER_MODEL_FILE));
+    const punctuation = existsSync(join(this.pythonDir, PUNCT_MODEL_DIR, 'model.int8.onnx'));
     let ffmpeg = false;
     try {
       execFileSync('ffmpeg', ['-version'], { stdio: 'ignore' });
@@ -111,6 +119,7 @@ export class ModelDownloader extends EventEmitter {
       teaAsr,
       vad,
       speakerEmbedding,
+      punctuation,
       ffmpeg,
       ready: sensevoice && vad,
       retired: this.retiredModels(),
@@ -124,12 +133,13 @@ export class ModelDownloader extends EventEmitter {
     for (const cancel of [...this.cancels]) cancel();
   }
 
-  private static readonly MODEL_MAP: Record<string, { dir?: string; file?: string; url?: string; stage: 'sensevoice' | 'breeze-gguf' | 'tea-asr' | 'vad' | 'speaker'; isArchive: boolean; packageName?: string; sha256?: string }> = {
+  private static readonly MODEL_MAP: Record<string, { dir?: string; file?: string; url?: string; stage: 'sensevoice' | 'breeze-gguf' | 'tea-asr' | 'vad' | 'speaker' | 'punctuation'; isArchive: boolean; packageName?: string; sha256?: string }> = {
     sensevoice: { dir: SENSEVOICE_MODEL_DIR, url: SENSEVOICE_ARCHIVE_URL, stage: 'sensevoice', isArchive: true },
     'breeze-gguf': { file: BREEZE_GGUF_MODEL_FILE, url: BREEZE_GGUF_MODEL_URL, stage: 'breeze-gguf', isArchive: false, packageName: 'transcribe-cpp' },
     'tea-asr': { file: TEA_ASR_MODEL_FILE, url: TEA_ASR_MODEL_URL, stage: 'tea-asr', isArchive: false, packageName: 'transcribe-cpp', sha256: TEA_ASR_MODEL_SHA256 },
     vad: { file: VAD_MODEL_FILE, url: VAD_MODEL_URL, stage: 'vad', isArchive: false },
     speaker: { file: SPEAKER_MODEL_FILE, url: SPEAKER_MODEL_URL, stage: 'speaker', isArchive: false, sha256: SPEAKER_MODEL_SHA256 },
+    punctuation: { dir: PUNCT_MODEL_DIR, url: PUNCT_ARCHIVE_URL, stage: 'punctuation', isArchive: true, sha256: PUNCT_ARCHIVE_SHA256 },
   };
 
   async downloadOne(modelKey: string): Promise<void> {
@@ -150,7 +160,7 @@ export class ModelDownloader extends EventEmitter {
     if (entry.isArchive) {
       const archiveName = `${modelKey}.tar.bz2`;
       const archivePath = join(this.pythonDir, archiveName);
-      await this.downloadFile(entry.url!, archivePath, entry.stage);
+      await this.downloadFile(entry.url!, archivePath, entry.stage, entry.sha256);
       if (this.aborted) return;
       this.emitProgress({ stage: 'extracting', percent: 0, downloadedMB: 0, totalMB: 0 });
       await this.extractTarBz2(archivePath, this.pythonDir);

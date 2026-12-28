@@ -170,6 +170,18 @@ class StopTailTests(unittest.TestCase):
         stopper.join(5)
         self.assertEqual(sum(block.size for block in transcriber.fed), 320)
 
+class FallbackSegmenterTailTests(unittest.TestCase):
+    def test_flush_closes_the_segment_still_being_said(self):
+        """The padding silence alone may not close it; the detector's own flush has to run before draining."""
+        segmenter = sidecar.VadSegmenter.__new__(sidecar.VadSegmenter)
+        segmenter._pending, segmenter.vad_window = np.zeros(0, dtype=np.float32), 512
+        segmenter._accept = lambda window: None
+        order: list = []
+        segmenter.vad = type('Vad', (), {'flush': lambda self: order.append('flush')})()
+        segmenter._drain = lambda: order.append('drain') or ['tail']
+        self.assertEqual(segmenter.flush(), ['tail'])
+        self.assertEqual(order, ['flush', 'drain'])
+
 
 if __name__ == '__main__':
     unittest.main()

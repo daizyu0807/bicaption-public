@@ -86,6 +86,19 @@ function assertPythonReady() {
   }
 }
 
+// Apple speech captions need this helper, and the captions window never opens without it. It is not in git.
+function buildAppleSttIfMissing() {
+  if (process.platform !== 'darwin') return;
+  if (existsSync(join(pythonDir, 'apple-stt')) && existsSync(join(projectRoot, 'AppleSTTHelper.app'))) return;
+  console.warn('\n[dev preflight] apple-stt is missing; building it (macOS may ask for Speech Recognition on first use).');
+  try {
+    execFileSync('bash', ['scripts/build-apple-stt.sh'], { stdio: 'inherit', cwd: projectRoot });
+  } catch {
+    console.warn('[dev preflight] apple-stt did not build. Apple speech captions will not start until it does:');
+    console.warn('- Run: npm run build:apple-stt');
+  }
+}
+
 function warnIfModelsMissing() {
   const missing = [];
   if (!existsSync(join(
@@ -149,10 +162,12 @@ async function main() {
   assertNodeDependenciesInstalled();
   assertPythonReady();
   warnIfModelsMissing();
+  buildAppleSttIfMissing();
 
   const compatibleNodePath = getCompatibleNodePath();
 
-  start(localBin('tsc'), ['-p', 'tsconfig.electron.json']);
+  // Finish compiling before Electron starts: an earlier build's dist/ is already there and would be loaded instead.
+  execFileSync(localBin('tsc'), ['-p', 'tsconfig.electron.json'], { stdio: 'inherit', cwd: projectRoot });
   const tsc = start(localBin('tsc'), ['-p', 'tsconfig.electron.json', '--watch', '--preserveWatchOutput']);
   const vite = start(compatibleNodePath, [join(projectRoot, 'node_modules', 'vite', 'bin', 'vite.js')]);
 

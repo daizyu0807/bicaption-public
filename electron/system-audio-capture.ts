@@ -16,6 +16,12 @@ import { writeFileSync } from 'node:fs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
+/**
+ * The rate of the PCM this hands out, whatever the output device runs at: Bluetooth headphones drop to 16 kHz while
+ * their microphone is open, and the sidecar resamples from this fixed figure.
+ */
+export const SYSTEM_AUDIO_SAMPLE_RATE = 48000;
+
 export type SystemAudioCallback = (pcmFloat32: Buffer) => void;
 
 interface CaptureState {
@@ -87,7 +93,7 @@ export class SystemAudioCapture {
       },
     });
 
-    this.state = { window: captureWindow, onSamples, sampleRate: 48000 };
+    this.state = { window: captureWindow, onSamples, sampleRate: SYSTEM_AUDIO_SAMPLE_RATE };
 
     // Forward renderer console to main for debugging.
     captureWindow.webContents.on('console-message', (_e: Electron.Event, ..._args: unknown[]) => {
@@ -105,6 +111,8 @@ export class SystemAudioCapture {
     writeFileSync(htmlPath, html, 'utf-8');
     console.log(`[system-audio] loading capture page: ${htmlPath}`);
     await captureWindow.loadFile(htmlPath);
+    // stop() may have run meanwhile; going on would take over the handlers of whatever started after it.
+    if (this.state?.window !== captureWindow) throw new Error('System audio capture stopped');
     console.log('[system-audio] capture page loaded, waiting for ready...');
 
     // Wait for the renderer to signal ready or error.
@@ -139,8 +147,11 @@ export class SystemAudioCapture {
       this.state.window.destroy();
     }
     this.state = null;
+    // A start still waiting is settled now, so its timeout cannot fire during a later capture.
+    const reject = this.readyReject;
     this.readyResolve = null;
     this.readyReject = null;
+    reject?.(new Error('System audio capture stopped'));
   }
 
   get isCapturing(): boolean {
@@ -148,7 +159,7 @@ export class SystemAudioCapture {
   }
 
   get sampleRate(): number {
-    return this.state?.sampleRate ?? 48000;
+    return this.state?.sampleRate ?? SYSTEM_AUDIO_SAMPLE_RATE;
   }
 
   // --- IPC handlers (arrow functions to preserve `this`) ---
@@ -225,7 +236,7 @@ registerProcessor('system-audio-processor', SystemAudioProcessor);
       return;
     }
     console.log('[capture] setting up AudioWorklet...');
-    const ctx = new AudioContext();
+    const ctx = new AudioContext({ sampleRate: ${SYSTEM_AUDIO_SAMPLE_RATE} });
     const source = ctx.createMediaStreamSource(new MediaStream(audioTracks));
     const blob = new Blob([${JSON.stringify(processorCode)}], { type: 'application/javascript' });
     const url = URL.createObjectURL(blob);

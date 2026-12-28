@@ -22,7 +22,7 @@ test('the downloader only knows models that have an option or a setting in the a
   }
   const map = downloader.match(/MODEL_MAP[\s\S]*?\n  \};/)?.[0] ?? '';
   const keys = [...map.matchAll(/^\s+'?([a-z0-9-]+)'?: \{/gm)].map((m) => m[1]).filter((k) => k !== 'dir');
-  assert.deepEqual(keys.sort(), ['breeze-gguf', 'sensevoice', 'speaker', 'tea-asr', 'vad']);
+  assert.deepEqual(keys.sort(), ['breeze-gguf', 'punctuation', 'sensevoice', 'speaker', 'tea-asr', 'vad']);
 });
 
 test('every downloadable model is selectable in at least one feature', () => {

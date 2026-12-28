@@ -42,9 +42,9 @@ test('both the main-process and renderer builders spread the shared vocabulary f
   assert.doesNotMatch(app, /dictationInitialPromptText: isDictation/);
 });
 
-test('without the Apple polish the final text still gets rule-based question marks', () => {
+test('without the Apple polish the final text gets the local corrections and rule-based question marks', () => {
   const main = readFileSync(new URL('../electron/main.ts', import.meta.url), 'utf8');
-  assert.match(main, /if \(!settings\.dictationAppleIntelligenceEnabled\) \{[\s\S]*?applyQuestionMarks\(event\.finalText \|\| event\.literalTranscript\)/);
+  assert.match(main, /if \(!polished \|\| \(polished\.fallbackReason && polished\.text === recognised\)\) \{[\s\S]*?applyQuestionMarks\(event\.localText \?\? recognised\)/);
 });
 
 test('the meeting dictionary needs the dictionary and the meeting toggle, and has its own field', () => {

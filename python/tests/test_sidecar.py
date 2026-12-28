@@ -757,6 +757,35 @@ class TranslationProviderTest(unittest.TestCase):
         self.assertEqual(event["chunkCount"], 1)
         self.assertEqual(event["latencyMs"], 30)
 
+    def test_dictation_final_applies_the_replacement_table(self) -> None:
+        table = "標籤 <= 標千\n標籤 <= 標前 || 商品, 列印, 價格"
+        for mode in ("disabled", "rules"):
+            for spoken, expected in (
+                ("這個商品的標前要換新的", "這個商品的標籤要換新的"),
+                ("那張標千掉在地上", "那張標籤掉在地上"),
+                ("大家在標前集合", "大家在標前集合"),
+            ):
+                with self.subTest(mode=mode, spoken=spoken):
+                    event = build_dictation_final_event(
+                        "s", [spoken], 0, 1, rewrite_mode=mode, output_style="literal", dictionary_text=table,
+                    )
+                    self.assertEqual(event["finalText"], expected)
+                    self.assertEqual(event["dictionaryText"], expected)
+                    self.assertEqual(event["literalTranscript"], spoken)
+                    self.assertEqual(bool(event["matchedCorrections"]), spoken != expected)
+
+    def test_dictation_hotwords_reach_the_tea_asr_session(self) -> None:
+        options: dict = {}
+
+        class Native:
+            def run(self, audio, **kwargs):
+                options.update(kwargs)
+                return types.SimpleNamespace(text="", language="zh")
+
+        vocabulary = sidecar_module.build_qwen3_vocabulary("", "", hotwords="Codex, 標籤")
+        sidecar_module.Qwen3AsrSession(Native(), vocabulary).recognize([0.0])
+        self.assertEqual(options["vocabulary"], ["Codex", "標籤"])
+
     def test_append_dictation_fragment_merges_short_tail_into_previous_part(self) -> None:
         parts: list[str] = []
         append_dictation_fragment(parts, "I'm a Mira and Amira and I are here today with a great")

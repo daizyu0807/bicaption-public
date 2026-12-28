@@ -14,6 +14,8 @@ function gate() {
   return { promise, open };
 }
 
+const LONG = '我們明天下午要一起開會討論這個專案接下來的進度還有預算要怎麼分配才會比較合理';
+
 async function launch(settings: Record<string, unknown> = {}) {
   const h: any = {
     windows: [], sent: [], clipboard: [], pastes: 0, ipc: new Map(), focusGate: Promise.resolve(), focusGates: [], polishGate: Promise.resolve(),
@@ -36,7 +38,7 @@ async function launch(settings: Record<string, unknown> = {}) {
     /** Releases after a hold long enough not to count as an accidental tap. */
     up: async () => { await sleep(320); h.hotkey.emit('event', { type: 'hotkey_up' }); await sleep(150); },
     cancel: () => h.ipc.get('dictation:cancel')() as Promise<{ ok: boolean }>,
-    final: (config = session()) => emit('dictation_final', { literalTranscript: '你好', finalText: '你好', dictionaryText: '你好', latencyMs: 1 }, config),
+    final: (config = session(), text = '你好', extra: Record<string, unknown> = {}) => emit('dictation_final', { literalTranscript: text, finalText: text, dictionaryText: text, latencyMs: 1, ...extra }, config),
     finishStop: async (config = session()) => {
       emit('session_stopped_ack', {}, config);
       h.sidecar.finishStop();
@@ -112,7 +114,7 @@ test('X while polishing drops the take and frees the hotkey at once', async () =
   app.h.polishGate = polish.promise;
   await app.down();
   await app.up();
-  app.final();
+  app.final(app.session(), LONG);
   await app.finishStop();
   await app.cancel();
   assert.equal(app.overlay().visible, false);
@@ -269,7 +271,7 @@ test('a release that arrives while the previous result is being polished still e
   const first = app.session();
   app.h.ipc.get('dictation:confirm')();
   await sleep(200);
-  app.final(first);
+  app.final(first, LONG);
   await app.finishStop(first);
   app.h.hotkey.emit('event', { type: 'hotkey_up' });
   polish.open();
@@ -470,4 +472,40 @@ test('when the hidden-overlay safeguard stops a take the user is told nothing wa
   assert.equal(app.h.pastes, 0);
   await app.down();
   assert.equal(app.dictationSessions().length, 2, 'the next press records');
+});
+
+test('a short take is polished too', async () => {
+  const polish = gate();
+  const app = await launch({ dictationAppleIntelligenceEnabled: true });
+  app.h.polishGate = polish.promise;
+  await app.down();
+  await app.up();
+  app.final(app.session(), '三個人', { localText: '3個人' });
+  await app.finishStop();
+  await sleep(1500);
+  assert.equal(app.h.pastes, 0, 'still waiting for the polish');
+  polish.open();
+  await sleep(200);
+  assert.equal(app.h.pastes, 1);
+  assert.equal(app.h.clipboard.at(-1), '三個人');
+});
+
+test('a polish that runs past its limit pastes once, and its late answer changes nothing', async () => {
+  const polish = gate();
+  const app = await launch({ dictationAppleIntelligenceEnabled: true });
+  app.h.polishGate = polish.promise;
+  await app.down();
+  await app.up();
+  app.final(app.session(), LONG, { localText: `${LONG}？` });
+  await app.finishStop();
+  await sleep(5000);
+  assert.equal(app.h.pastes, 0, 'still waiting for the polish');
+  await sleep(1400);
+  assert.equal(app.h.pastes, 1);
+  const written = [...app.h.clipboard];
+  assert.equal(written.at(-1), `${LONG}？`);
+  polish.open();
+  await sleep(200);
+  assert.equal(app.h.pastes, 1);
+  assert.deepEqual(app.h.clipboard, written);
 });

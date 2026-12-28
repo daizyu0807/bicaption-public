@@ -84,7 +84,7 @@ test('the renderer learns the final text before the paste, so the outputting sta
   assert.notEqual(sendFinal, -1);
   assert.equal(text.split("sendToWindows('sidecar:event', event)").length - 1, 1, 'the final event is sent exactly once');
   assert.ok(sendFinal < text.indexOf('deliverDictationOutput('), 'sent after polishing and before the clipboard and paste');
-  assert.ok(sendFinal > text.indexOf('polishDictationText'), 'sent after the polish has produced the text');
+  assert.ok(text.indexOf('polishWithinLimits') >= 0 && sendFinal > text.indexOf('polishWithinLimits'), 'sent after the polish has produced the text');
   assert.ok(text.indexOf('clearActiveSession(event.sessionId)') > text.indexOf('deliverDictationOutput('), 'session bookkeeping still happens last');
 });
 

@@ -10,6 +10,8 @@ Live bilingual captions, meeting transcripts, and hold-to-talk dictation for mac
 
 ### 安裝與首次使用
 
+> 本頁描述的是目前原始碼（0.1.16）。Releases 上的安裝檔目前是 0.1.15，不含錄音中的暫定文字、潤飾 6 秒上限、本地標點與數字轉換、標點模型下載，需要的話請依下方 Development 自行建置。
+
 安裝包支援 **Apple Silicon（arm64）**。Apple 原生翻譯需要 **macOS 15 或更新版本**；macOS 26 起使用持續翻譯元件。
 
 1. 從 [最新 Release](https://github.com/daizyu0807/bicaption-public/releases/latest) 下載 DMG，將 BiCaption 拖到「應用程式」。
@@ -30,10 +32,10 @@ macOS 14 以前也可以在 Finder 對 BiCaption 按右鍵選「打開」；macO
 
 ### 功能與模型
 
-- **雙語字幕**：擷取麥克風或系統音訊，在浮動視窗顯示原文與翻譯。「預覽字幕視窗」位於浮動視窗外觀設定。
+- **雙語字幕**：擷取麥克風或系統音訊，在浮動視窗顯示原文與翻譯。停止字幕或會議時，系統聲音擷取會一起停止。「預覽字幕視窗」位於浮動視窗外觀設定。
 - **會議字幕**：會議進行時開啟浮動字幕視窗（可選原文＋譯文或只顯示譯文），設定視窗另有「即時」與可搜尋的「紀錄」檢視；保留原文與翻譯、區分音訊來源，可複製或匯出 txt／Markdown／SRT／VTT；選用的發言者辨識（需下載約 27 MB 模型）能把同一來源裡不同的人標成「遠端」「遠端 2」…，可點名牌為每位命名，也可選填預計人數；會議結束時會用整場資料重新分組，讓標籤更一致；會議中可「停止收音」而不結束會議，也能中途開啟翻譯；會議洞察可針對最近一段或整場，並連回逐字稿原文。
 - **會議紀錄**：可用 Apple 智慧產生整場的「完整會議記錄」（分段整理後合併，含下一步）；會議中可選擇在背景先摘要已結束的段落。也可改用 Apple 原生語音邊說邊出字（中英夾雜與語速很快時較不準，且會議中無法暫停收音）。
-- **語音輸入**：按住快捷鍵說話，放開後辨識並複製或貼上文字；自動補標點與問號，可選擇個人詞庫與 Apple 智慧潤飾，輸出風格可選「忠實修正」（只修正辨識錯誤）或「潤飾整理」。貼上前會確認焦點與權限，選「貼到目前視窗」時貼完會還原原本的剪貼簿。啟用語音輸入時，開啟 App 後與改選引擎時會在背景預先載入所選的本地模型（已下載才會載入，並釋放其他引擎的閒置模型）；放開快捷鍵就停止收音，即使模型還在載入，已說的內容照常辨識；字幕或會議進行中按語音輸入快捷鍵，會先結束它再聽寫，在它結束前就放開或按叉叉則不會開始錄音；錄音或辨識中點動畫圖示不會收起浮動視窗；模型還在載入時就會提示麥克風已在收音。浮動視窗的叉叉在任何階段都能取消這一次，取消後不會貼上；停止麥克風卡住時會自動重新啟動辨識元件，並告知這一次沒有保留。
+- **語音輸入**：按住快捷鍵說話，放開後辨識並複製或貼上文字；自動補標點與問號，可選擇個人詞庫與 Apple 智慧潤飾，輸出風格可選「忠實修正」（只修正辨識錯誤）或「潤飾整理」。貼上前會確認焦點與權限，選「貼到目前視窗」時貼完會還原原本的剪貼簿。啟用語音輸入時，開啟 App 後與改選引擎時會在背景預先載入所選的本地模型（已下載才會載入，並釋放其他引擎的閒置模型）；錄音中浮動視窗會顯示暫定文字（會隨後續語音改寫，放開後以整段定稿為準；定稿前不會貼到其他 App；限本機的 TEA-ASR 與 SenseVoice）；放開快捷鍵就停止收音，即使模型還在載入，已說的內容照常辨識；字幕或會議進行中按語音輸入快捷鍵，會先結束它再聽寫，在它結束前就放開或按叉叉則不會開始錄音；錄音或辨識中點動畫圖示不會收起浮動視窗；模型還在載入時就會提示麥克風已在收音。浮動視窗的叉叉在任何階段都能取消這一次，取消後不會貼上；停止麥克風卡住時會自動重新啟動辨識元件，並告知這一次沒有保留。
 - **語音輸入的輔助功能**：「麥克風待命」（預設關閉）讓麥克風保持開啟，連同按下快捷鍵前約 0.45 秒一起辨識；開啟時麥克風指示會一直亮著，聲音只暫存在記憶體；關閉後麥克風隨即關閉，若當下正在用它聽寫，則在該次結束時關閉。選單可「複製最近的語音輸入」。改正聽寫結果後，同一修正累積多次會先請你確認，才寫入字典規則。
 - **統一的來源與模型選擇**：雙語字幕、會議字幕、語音輸入三個頁面，使用同一組「聲音來源／語音辨識／翻譯」區塊與欄位順序，並在引擎下方顯示它的實測數字。會議開始收音後，這個區塊會自動收合成一行，需要時可展開。
 - **Menubar 常駐**：關閉設定視窗後 App 會繼續執行。設定自動儲存；進行中的會議需以畫面上的套用操作更新設定。
@@ -64,7 +66,7 @@ Breeze ASR 25 的 MLX 版與 Qwen3-ASR 0.6B 已移除。原本選用它們的設
 
 新安裝的預設值：語音輸入使用 TEA-ASR＋Apple 智慧潤飾，雙語字幕使用 SFSpeechRecognizer＋Apple 翻譯，會議字幕使用 SenseVoice。TEA-ASR（約 1.7 GB）不會自動下載，請到「語音模型」頁下載；下載前語音輸入改用 SenseVoice，SenseVoice 也沒有時改用 SFSpeechRecognizer（來源語言為自動偵測時沒有可代用的引擎）。TEA-ASR 只支援中文與英文，日語、韓語請改選其他引擎。已有的設定不會被改動，要換成新預設請在語音輸入頁按「恢復預設」。
 
-Apple 智慧潤飾需要支援 Apple 智慧功能的 macOS 26 以上環境，只負責補標點：「忠實修正」不改任何字，「潤飾整理」只刪除贅詞、重複與說錯後更正的部分；問號由規則補上，關閉潤飾時同樣適用。
+Apple 智慧潤飾需要支援 Apple 智慧功能的 macOS 26 以上環境，只負責補標點：「忠實修正」不改任何字，「潤飾整理」只刪除贅詞、重複與說錯後更正的部分；問號由規則補上，關閉潤飾時同樣適用。開啟潤飾時不論長短都送潤飾，超過 6 秒（視為卡住）才改貼未潤飾的文字，晚到的結果丟棄。個人詞庫的替換規則在潤飾前套用，關閉潤飾時也一樣。未潤飾時改用本地修正：有標點模型時由模型補標點（只插標點、不改字），並把百分比、日期、整點與帶單位的數量寫成數字。標點模型不會自動下載，在模型頁按「下載」取得（下載約 62 MB、解開約 76 MB）；沒有模型就沿用原本的規則。
 
 模型授權與出處（模型由 App 依你的操作下載，BiCaption 的 repo 與安裝檔不含模型檔）：
 
@@ -73,6 +75,7 @@ Apple 智慧潤飾需要支援 Apple 智慧功能的 macOS 26 以上環境，只
 | TEA-ASR 1.1 | [JacobLinCool/TEA-ASR-1.1](https://huggingface.co/JacobLinCool/TEA-ASR-1.1)（MIT）；底模 [Qwen3-ASR 1.7B](https://huggingface.co/Qwen/Qwen3-ASR-1.7B)（Apache-2.0） | 第三方轉檔 [mukiwu/TEA-ASR-1.1-transcribe-gguf](https://huggingface.co/mukiwu/TEA-ASR-1.1-transcribe-gguf)（Q6_K，版本與 SHA-256 固定） |
 | Breeze ASR 25 | [MediaTek-Research/Breeze-ASR-25](https://huggingface.co/MediaTek-Research/Breeze-ASR-25)（Apache-2.0） | 第三方轉檔 [handy-computer/Breeze-ASR-25-gguf](https://huggingface.co/handy-computer/Breeze-ASR-25-gguf)（Q4_K_M） |
 | SenseVoice | [FunAudioLLM/SenseVoiceSmall](https://huggingface.co/FunAudioLLM/SenseVoiceSmall)（FunASR Model License v1.1） | [sherpa-onnx](https://k2-fsa.github.io/sherpa/onnx/sense-voice/pretrained.html) 轉成 ONNX 的版本 |
+| 標點 CT-Transformer | [FunASR punc_ct-transformer](https://modelscope.cn/models/iic/punc_ct-transformer_zh-cn-common-vocab272727-pytorch)（ModelScope 標示 Apache-2.0；FunASR Model License v1.1 要求標示出處並保留模型名稱） | [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx/releases/tag/punctuation-models) 轉成 ONNX 的版本（SHA-256 固定） |
 | Silero VAD | [snakers4/silero-vad](https://github.com/snakers4/silero-vad)（MIT） | sherpa-onnx 發佈的 ONNX 檔 |
 | 發言者辨識 CAM++ | [ModelScope 原始模型](https://modelscope.cn/models/iic/speech_campplus_sv_zh_en_16k-common_advanced)（Apache-2.0） | [csukuangfj/speaker-embedding-models](https://huggingface.co/csukuangfj/speaker-embedding-models)（該轉檔頁未標授權；SHA-256 固定） |
 
@@ -101,6 +104,8 @@ Apple 智慧潤飾需要支援 Apple 智慧功能的 macOS 26 以上環境，只
 - 選用聽寫快捷鍵／自動貼上時，才需要輸入監控／輔助使用權限。
 - 翻譯語言包是下載項目，並非額外隱私權限。準備時需網路，下載完成後可供本機翻譯。
 
+用 `npm run dev` 開發時，系統聲音的權限算在啟動它的終端機身上：該終端機要列在「螢幕與系統錄音」的「僅系統錄音」清單，否則收到的全是靜音且不會報錯；有些終端機不會跳詢問，需手動加入。
+
 ### 更新
 
 點 menubar 的 **檢查更新**。0.1.13 起，若新版與目前安裝的版本使用同一張簽章憑證、安裝位置可寫入、且沒有進行中的字幕、會議或聽寫，會多出「立即更新」：按下後 App 才會下載、驗證雜湊與簽章、替換並重新開啟，不會在背景自行安裝。不符合條件時（例如從 0.1.12 或更早版本升級），只提供「前往下載」，開啟本公開 repo 的 Release，下載後退出舊版，再將新版覆蓋到「應用程式」。
@@ -113,7 +118,9 @@ ad-hoc 簽章更新後可能需要重新授權。若已勾選卻無法收音或�
 
 ### Install and prepare
 
-This release provides an **Apple Silicon (arm64)** build. Apple on-device translation requires **macOS 15+**; macOS 26+ uses the persistent translation helper.
+> This page describes the current source (0.1.16). The installer on Releases is still 0.1.15, which lacks the live preview while recording, the six-second polish limit, the local punctuation and number fixes and the punctuation model download; build from source (see Development) to get them.
+
+The releases provide an **Apple Silicon (arm64)** build. Apple on-device translation requires **macOS 15+**; macOS 26+ uses the persistent translation helper.
 
 1. Download the DMG from the [latest Release](https://github.com/daizyu0807/bicaption-public/releases/latest) and drag BiCaption into Applications.
 2. Open the installed app. Settings come to the foreground on launch.
@@ -133,17 +140,17 @@ On macOS 14 and earlier you can also right-click the app in Finder and choose **
 
 ### Features
 
-- **Bilingual captions**: microphone or system audio, with source text and translation in a floating overlay. Preview is under floating-window appearance.
+- **Bilingual captions**: microphone or system audio, with source text and translation in a floating overlay. Stopping captions or a meeting also stops the system-audio capture. Preview is under floating-window appearance.
 - **Meeting captions**: a floating caption window during the meeting (source + translation, or translation only), plus a live view and a searchable log in settings; bilingual transcripts with source labels, copy or export as txt/Markdown/SRT/VTT, optional speaker separation (a ~27 MB model download) that labels different voices inside one source as Remote / Remote 2 … (name each speaker, optionally give the expected head count, and the whole meeting is regrouped when it ends so labels stay consistent), pausing listening without ending the meeting, translation that can be turned on mid-meeting, and meeting insights for the recent stretch or the whole meeting that link back to the transcript.
 - **Meeting notes**: full notes of the whole meeting with next steps, written with Apple Intelligence (optionally summarising finished parts in the background), offline re-transcription of the last recording, and Apple speech as a real-time meeting engine (less accurate with mixed or fast speech; listening cannot be paused).
-- **Dictation**: hold a hotkey to record, release to transcribe, then copy or paste. Punctuation and question marks are added automatically; a personal vocabulary and Apple Intelligence polish are optional, and the output style can be "faithful" (fix recognition errors only) or "polished". Auto-paste checks focus and permissions first and, in paste-only mode, restores your previous clipboard. Letting go of the key stops listening, even while the model is still loading, and what you already said is recognised. Pressing the dictation hotkey during captions or a meeting ends that session first; if you let go or press X before it has ended, no recording starts. Clicking the animated icon while a take is being recorded or transcribed leaves the overlay up. When dictation is enabled, the selected local model is loaded in the background after launch and when you switch engines (only if already downloaded; idle models of other engines are released), and the overlay says the microphone is already listening while a model loads. The X on the overlay cancels the take at any stage without pasting. If stopping the microphone hangs, the recognition process is restarted automatically and you are told that take was lost.
+- **Dictation**: hold a hotkey to record, release to transcribe, then copy or paste. Punctuation and question marks are added automatically; a personal vocabulary and Apple Intelligence polish are optional, and the output style can be "faithful" (fix recognition errors only) or "polished". Auto-paste checks focus and permissions first and, in paste-only mode, restores your previous clipboard. While recording, the overlay shows provisional words that are rewritten as you speak; the whole take is finalised on release and nothing reaches other apps before that (local TEA-ASR and SenseVoice only). Letting go of the key stops listening, even while the model is still loading, and what you already said is recognised. Pressing the dictation hotkey during captions or a meeting ends that session first; if you let go or press X before it has ended, no recording starts. Clicking the animated icon while a take is being recorded or transcribed leaves the overlay up. When dictation is enabled, the selected local model is loaded in the background after launch and when you switch engines (only if already downloaded; idle models of other engines are released), and the overlay says the microphone is already listening while a model loads. The X on the overlay cancels the take at any stage without pasting. If stopping the microphone hangs, the recognition process is restarted automatically and you are told that take was lost.
 - **Dictation extras**: an optional always-ready microphone (off by default; the microphone indicator stays on, audio is held in memory only, and turning it off closes the microphone right away, or when the current dictation ends if it is using it) that keeps about 0.45 s from before the key press, a menu item to copy recent dictations, and learned corrections that are written to your dictionary only after you confirm them.
 - **One source and model block**: captions, meetings and dictation share the same source / recognition / translation fields in the same order, with the chosen engine's measured figures underneath. Once a meeting is running the block folds into one line.
 - **Menu Bar mode**: closing settings keeps the app running in the menu bar. Settings save automatically.
 - **Recognition**: Apple speech (default for captions), SenseVoice (default for meetings; use it for Japanese, Korean and Cantonese), TEA-ASR 1.1 (default for dictation, also offered for meetings; Chinese and English only), Breeze ASR 25 (dictation; uses less memory than TEA-ASR), and Groq Whisper (dictation; a cloud service that receives your audio, with your own API key). Local models require an in-app download; sources and licences are listed in the Chinese section above.
 - **Translation**: Apple on-device translation, with English, Traditional Chinese, Japanese, and Korean app options. Download language packs first; no translation API key is needed.
 
-Defaults for new installs: dictation uses TEA-ASR with Apple polish, bilingual captions use SFSpeechRecognizer with Apple translation, and meeting captions use SenseVoice. TEA-ASR is not downloaded automatically; until it is, dictation uses SenseVoice, or SFSpeechRecognizer when SenseVoice is missing too. Existing settings are left untouched. Apple polish needs macOS 26+ with Apple Intelligence available and only adds punctuation: faithful mode never changes a word, and polished mode only removes fillers, repeats and retracted self-corrections. Question marks are added by rule, with or without polish.
+Defaults for new installs: dictation uses TEA-ASR with Apple polish, bilingual captions use SFSpeechRecognizer with Apple translation, and meeting captions use SenseVoice. TEA-ASR is not downloaded automatically; until it is, dictation uses SenseVoice, or SFSpeechRecognizer when SenseVoice is missing too. Existing settings are left untouched. Apple polish needs macOS 26+ with Apple Intelligence available and only adds punctuation: faithful mode never changes a word, and polished mode only removes fillers, repeats and retracted self-corrections. Question marks are added by rule, with or without polish. With polish on, every take is polished; only one that takes more than six seconds is treated as stuck, and the unpolished text is used instead. Personal-vocabulary replacement rules apply before the polish, and also when it is off. Unpolished text gets local corrections: punctuation from a CT-Transformer model when it is present (marks only, no words change) and digits for percentages, dates, clock hours and quantities with units. The model is not downloaded automatically: press 下載 on the models page (about 62 MB to download, 76 MB unpacked). Without it the previous rules are used.
 
 Breeze and TEA-ASR read only Chinese and English (including mixed speech). Engines you no longer have (Breeze MLX, Qwen3-ASR) are replaced once with a notice, and their files can be removed from the models page. Output timing depends on segment length and hardware. The free Google translation endpoint, experimental SpeechAnalyzer, and Gemini Live options have been removed. The default package does not include the optional local LLM polishing runtime.
 
@@ -192,6 +199,8 @@ npm run build:apple-stt
 npm run build:global-hotkey
 npm run dev
 ```
+
+System audio in `npm run dev` is permitted to the terminal that starts it, not to BiCaption: that terminal needs the **System Audio Recording Only** permission under Screen & System Audio Recording. Without it capture delivers silence with no error, and some terminals never show the prompt, so add them by hand.
 
 Download recognition models in the app, or use `bash scripts/download-models.sh`. Development and packaged builds use different model directories.
 

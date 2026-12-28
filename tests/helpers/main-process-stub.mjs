@@ -65,7 +65,19 @@ const modules = {
       startListening() {} stopListening() {}
     }
   `,
-  './system-audio-capture.js': `export class SystemAudioCapture { start() { return Promise.resolve(48000); } stop() {} }`,
+  './system-audio-capture.js': `
+    export const SYSTEM_AUDIO_SAMPLE_RATE = 48000;
+    export class SystemAudioCapture {
+      start() {
+        const h = globalThis.__harness;
+        if (!h.sck) return Promise.resolve(48000);
+        if (h.sck.running) return Promise.reject(new Error('System audio capture already running'));
+        h.sck.running = true;
+        return new Promise((resolve, reject) => h.sck.starts.push({ resolve, reject }));
+      }
+      stop() { const sck = globalThis.__harness.sck; if (sck) sck.running = false; }
+    }
+  `,
   './settings.js': `
     export const loadSettings = () => globalThis.__harness.settings;
     export const saveSettings = partial => Object.assign(globalThis.__harness.settings, partial);
@@ -82,8 +94,11 @@ const modules = {
   './dictation-native-window.js': `export const readNativeFocusWindow = async () => null; export const resolveNativeFocusGeometry = () => ({ input: null });`,
   './apple-intelligence.js': `
     export const prewarmAppleIntelligence = async () => true;
-    export const runAppleIntelligence = async () => ({});
-    export const polishDictationText = async text => { await globalThis.__harness.polishGate; return { text, applied: true }; };
+    // The real polish logic runs (electron/dictation-polish.ts); only the on-device model is faked.
+    export const runAppleIntelligence = async (_helper, request) => {
+      await globalThis.__harness.polishGate;
+      return { status: 'ok', text: request?.text ?? '' };
+    };
   `,
   './model-downloader.js': `
     import { EventEmitter } from 'node:events';

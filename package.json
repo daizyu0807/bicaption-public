@@ -1,6 +1,6 @@
 {
   "name": "bicaption",
-  "version": "0.1.15",
+  "version": "0.1.16",
   "description": "Realtime bilingual caption overlay for macOS — local STT with Apple on-device translation",
   "license": "MIT",
   "author": "davedai",

@@ -37,6 +37,7 @@ import sounddevice as sd
 from opencc import OpenCC
 import sherpa_onnx
 from apple_helper_launch import launch_apple_helper
+from dictation_local_fix import local_dictation_text
 from trace_log import append_trace, describe_error_body, private_text, private_texts, trace_content_enabled
 from zh_convert import convert_recognized, variant_partners
 
@@ -810,6 +811,15 @@ def build_dictation_transcript_from_fragments(
     return normalize_text("".join(pieces)), normalized_parts
 
 
+@functools.lru_cache(maxsize=1)
+def _simplifier() -> OpenCC:
+    return OpenCC("t2s")
+
+
+def _to_simplified(text: str) -> str:
+    return _simplifier().convert(text)
+
+
 def build_dictation_final_event(
     session_id: str,
     transcript_parts: list[str | DictationFragment],
@@ -831,6 +841,7 @@ def build_dictation_final_event(
     local_llm_model: str = "",
     local_llm_runner: str = "",
     local_llm_prompt: str = "",
+    dictionary_text: str = "",
 ) -> dict[str, Any]:
     transcript_with_boundaries, normalized_parts = build_dictation_transcript_from_fragments(
         transcript_parts,
@@ -846,9 +857,11 @@ def build_dictation_final_event(
     if convert_s2t and opencc_s2t is not None and transcript:
         transcript = opencc_s2t.convert(transcript)
         transcript_with_boundaries = opencc_s2t.convert(transcript_with_boundaries)
-    dictionary_result = transcript
-    matched_corrections: list[str] = []
-    final_text = transcript
+    # The replacement table applies to every take, whatever polishes it afterwards.
+    entries = parse_dictation_dictionary(dictionary_text)
+    dictionary_result, matched_corrections = apply_dictation_dictionary(transcript, entries)
+    transcript_with_boundaries, _ = apply_dictation_dictionary(transcript_with_boundaries, entries)
+    final_text = dictionary_result
     rewrite_backend = "disabled"
     rewrite_applied = False
     fallback_reason: str | None = None
@@ -920,12 +933,22 @@ def build_dictation_final_event(
         "endedAtMs": ended_at_ms,
         "latencyMs": max(0, ended_at_ms - started_at_ms),
     }
+    # What the app pastes when Apple Intelligence does not polish this take; a cloud or LLM rewrite stands as it is.
+    if rewrite_backend in ("disabled", "rules") and contains_cjk(final_text):
+        fix_started = time.monotonic()
+        local_text, punctuated = local_dictation_text(final_text, MODEL_BASE_DIR, _to_simplified)
+        trace_debug(
+            f"dictation local_fix ms={int((time.monotonic() - fix_started) * 1000)} punct_model={punctuated}"
+        )
+        if local_text != final_text:
+            event["localText"] = local_text
     trace_debug(
         "dictation final "
         f"backend={rewrite_backend} "
         f"applied={rewrite_applied} "
         f"fallback={fallback_reason or 'none'} "
         f"literal_len={len(transcript)} "
+        f"dictionary={len(matched_corrections)} "
         f"final_len={len(final_text)}"
     )
     return event
@@ -2976,6 +2999,7 @@ class AudioCapture:
         self._sck_bytes_received = 0
         self._sck_samples_received = 0
         self._sck_chunks_received = 0
+        self._sck_peak = 0.0  # loudest sample so far: tells silence from no packets in the trace
         self._sck_started_at_monotonic = 0.0
         self._sck_last_trace_at_monotonic = 0.0
 
@@ -3004,7 +3028,7 @@ class AudioCapture:
             "sck_audio_progress "
             f"source={source} elapsed_ms={elapsed_ms} "
             f"bytes={self._sck_bytes_received} samples={self._sck_samples_received} "
-            f"chunks={self._sck_chunks_received}"
+            f"chunks={self._sck_chunks_received} peak={self._sck_peak:.3f}"
         )
 
     def _read_sck_pipe(self) -> None:
@@ -3020,6 +3044,7 @@ class AudioCapture:
                     break
                 samples = np.frombuffer(data, dtype=np.float32).copy()
                 if samples.size > 0:
+                    self._sck_peak = max(self._sck_peak, float(np.max(np.abs(samples))))
                     self._note_sck_audio(len(data), int(samples.size), 'apple-stt-stdout')
                     self.output_queue.put(samples)
         except Exception as exc:
@@ -3029,7 +3054,7 @@ class AudioCapture:
                 "sck_audio_reader_exit "
                 "source=apple-stt-stdout "
                 f"bytes={self._sck_bytes_received} samples={self._sck_samples_received} "
-                f"chunks={self._sck_chunks_received}"
+                f"chunks={self._sck_chunks_received} peak={self._sck_peak:.3f}"
             )
 
     def _read_electron_sck_pipe(self) -> None:
@@ -3059,6 +3084,7 @@ class AudioCapture:
                     # Update level from SCK audio when mic is disabled.
                     if self._mic_disabled:
                         self.level = max(0.0, min(1.0, math.sqrt(float(np.mean(np.abs(samples))) * 8)))
+                    self._sck_peak = max(self._sck_peak, float(np.max(np.abs(samples))))
                     self._note_sck_audio(len(data), int(samples.size), 'electron-pipe')
                     self.output_queue.put(samples)
         except Exception as exc:
@@ -3069,7 +3095,7 @@ class AudioCapture:
                 "sck_audio_reader_exit "
                 "source=electron-pipe "
                 f"bytes={self._sck_bytes_received} samples={self._sck_samples_received} "
-                f"chunks={self._sck_chunks_received}"
+                f"chunks={self._sck_chunks_received} peak={self._sck_peak:.3f}"
             )
 
     def _read_sck_stderr(self) -> None:
@@ -3788,6 +3814,14 @@ class VadSegmenter:
         joined = np.concatenate(self._history) if self._history else np.zeros(0, dtype=np.float32)
         return joined[start - self._history_start:end - self._history_start]
 
+    def open_audio(self) -> np.ndarray | None:
+        """Audio of the speech still being said (not yet returned as a segment). Reads only; changes nothing."""
+        if not self.vad.is_speech_detected():
+            return None
+        start = max(int(self.vad.current_segment.start), self._history_start)
+        pre_from = max(start - self.pre_roll_samples, self._last_end, self._history_start)
+        return self._audio(min(pre_from, start), self._history_start + self._history_size)
+
     def feed(self, samples: np.ndarray, base_time_ms: int) -> list[VadSegment]:
         if self._origin_ms is None:
             self._origin_ms = int(base_time_ms)
@@ -3809,6 +3843,9 @@ class VadSegmenter:
         silence_windows = int(math.ceil(0.35 * SAMPLE_RATE / self.vad_window))
         for _ in range(max(1, silence_windows)):
             self._accept(np.zeros(self.vad_window, dtype=np.float32))
+        # That silence is not always enough for the detector to close the last segment; without this the words being
+        # said when the key was let go were silently dropped.
+        self.vad.flush()
         return self._drain()
 
     def _segment(self, start: int, end: int, pre_from: int | None = None) -> VadSegment:
@@ -3975,6 +4012,17 @@ class ProbVadSegmenter(VadSegmenter):
 
     _flushing = False
 
+    def open_audio(self) -> np.ndarray | None:
+        """Audio of the speech still being said (not yet returned as a segment). Reads only; changes nothing."""
+        if self._ready:
+            start = self._ready[0][0]
+        elif self._triggered:
+            start = self._start
+        else:
+            return None
+        pre_from = max(start - self.pre_roll_samples, self._last_end, self._history_start)
+        return self._audio(min(pre_from, start), self._cursor)
+
     def flush(self) -> list[VadSegment]:
         if self._pending.size > 0:
             padding = (self.vad_window - self._pending.size % self.vad_window) % self.vad_window
@@ -4085,6 +4133,79 @@ class SenseVoiceTranscriber:
             confidence=0.0,
             detected_lang=lang,
         )]
+
+
+# Shortest pause between two live previews; a slower engine waits as long as its last decode took, so it spends at
+# most about half of the recording decoding previews.
+DICTATION_PREVIEW_MIN_INTERVAL_SECONDS = 0.5
+
+
+def join_preview_text(parts: list[str]) -> str:
+    text = ""
+    for part in (p.strip() for p in parts):
+        if not part:
+            continue
+        if text and not (_is_cjk_char(text[-1]) or _is_cjk_char(part[0]) or text[-1] in "，。？！、"):
+            text += " "
+        text += part
+    return text
+
+
+class DictationPreview:
+    """Live, rewritable text while a dictation is being recorded.
+
+    The engines decode whole utterances only, so the speech still being said is decoded again every so often and shown
+    after the finished segments. Nothing here reaches the result that is pasted: that is still built from the finished
+    segments. Runs on the stream thread, so the engine's session is never used by two threads at once.
+    """
+
+    def __init__(self, transcriber: Any, convert: Any = None, clock: Any = time.monotonic) -> None:
+        self._segmenter = getattr(transcriber, "segmenter", None)
+        self._transcriber = transcriber
+        self._convert = convert or (lambda text: text)
+        self._clock = clock
+        # Cloud and Apple engines have no local segmenter to read from: no preview for them. Breeze takes about a second
+        # per decode, and one still running when the key is let go delayed the result by 0.4-0.8 s: none for it either.
+        self.enabled = (callable(getattr(self._segmenter, "open_audio", None))
+                        and not isinstance(getattr(transcriber, "recognizer", None), BreezeGgufSession))
+        self._next_at = 0.0
+        self._committed = 0
+        self._shown = ""
+        self._decoded_samples = 0
+        self._open_text = ""
+
+    def update(self, parts: list[str]) -> str | None:
+        """The new preview text, or None when there is nothing new to show."""
+        if not self.enabled:
+            return None
+        try:
+            audio = self._segmenter.open_audio()
+            if len(parts) != self._committed:  # a segment finished: its provisional words are now in parts
+                self._committed = len(parts)
+                self._open_text = ""
+                self._decoded_samples = 0
+            if audio is None:
+                self._open_text = ""
+                self._decoded_samples = 0
+            elif (audio.size >= MIN_SPEECH_SAMPLES and audio.size != self._decoded_samples
+                  and self._clock() >= self._next_at):
+                started = self._clock()
+                text, _lang = self._transcriber._recognize(audio)
+                finished = self._clock()
+                self._next_at = finished + max(DICTATION_PREVIEW_MIN_INTERVAL_SECONDS, finished - started)
+                self._decoded_samples = audio.size
+                self._open_text = text
+            shown = join_preview_text([*parts, self._open_text])
+            if shown:
+                shown = self._convert(shown)
+        except Exception as error:  # a preview must never cost the take
+            self.enabled = False
+            trace_debug(f"dictation preview disabled: {type(error).__name__}: {error}")
+            return None
+        if shown == self._shown:
+            return None
+        self._shown = shown
+        return shown
 
 
 def _recognizer_of(transcriber) -> dict[str, Any]:
@@ -5335,6 +5456,7 @@ class SidecarApp:
                     local_llm_model=self.config.dictation_local_llm_model,
                     local_llm_runner=self.config.dictation_local_llm_runner,
                     local_llm_prompt=self.config.dictation_local_llm_prompt,
+                    dictionary_text=self.config.dictation_dictionary_text,
                 )
             )
             if self._dictation_final_session_id != self.config.session_id:
@@ -5957,6 +6079,13 @@ class SidecarApp:
                 emit({"type": "error", "code": "recognition_failed", "message": f"{summary}（{detail}）", "recoverable": True})
             return []
 
+    def _convert_preview(self, text: str) -> str:
+        """Live words in the same script as the result (see the dictation_final build in stop_session)."""
+        config = self.config
+        if config is None or not contains_cjk(text) or not wants_traditional(config.source_lang, config.target_lang):
+            return text
+        return self._convert_s2t(text)
+
     def _stream_loop(self) -> None:
         assert self.config is not None
         self.recognition_error_reported = False
@@ -5973,6 +6102,9 @@ class SidecarApp:
 
         session_start_ms = now_ms()
         total_samples_fed = 0
+        preview = None
+        if self.config.mode == "dictation":
+            preview = DictationPreview(transcriber, convert=self._convert_preview)
 
         def feed_block(incoming: np.ndarray) -> None:
             nonlocal total_samples_fed
@@ -6005,6 +6137,12 @@ class SidecarApp:
             if incoming.size == 0:
                 continue
             feed_block(incoming)
+
+            # After the key is let go nothing more is decoded for show: the final result must not wait.
+            if preview is not None and not self.stop_event.is_set():
+                text = preview.update([_get_dictation_fragment_text(part) for part in self.dictation_parts])
+                if text is not None and not self.stop_event.is_set():
+                    emit({"type": "dictation_partial", "mode": "dictation", "sessionId": self.config.session_id, "text": text})
 
         # stop_session stops the producer before setting stop_event, so whatever is still queued is the complete
         # tail of the recording. Feed it before the thread ends so the recogniser flush sees every sample.

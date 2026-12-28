@@ -29,7 +29,7 @@ import type {
 } from '../electron/types.js';
 import { applySettingsOverlayStyle, initialViewState, reduceSidecarEvent } from './caption-state.js';
 import { defaultDurationsForEngine, learnStageDuration, progressFraction, stageIsRunningLong, type StageDurations, type TimedStage } from './dictation-progress-model.js';
-import { getDictationProgress, initialDictationViewState, reduceDictationEvent, reduceDictationOutputStatus, reduceDictationStarting } from './dictation-state.js';
+import { getDictationPreviewText, getDictationProgress, initialDictationViewState, reduceDictationEvent, reduceDictationOutputStatus, reduceDictationStarting } from './dictation-state.js';
 import { pickPreferredInputDevice, resolveDictationDeviceId, SYSTEM_DEFAULT_DEVICE_ID } from './device-preferences.js';
 import { getDictationHotkeyLabel, isModifierOnlyHotkey, validateDictationHotkey } from './dictation-hotkey.js';
 import { currentPartials, initialMeetingViewState, reduceMeetingEvent } from './meeting-state.js';
@@ -279,8 +279,14 @@ export function OverlayView({
 
   if (isDictationOverlayMode) {
     const orbTone = dictationProgress?.tone ?? 'live';
+    const previewText = getDictationPreviewText(dictationState);
     return (
       <main className="overlay-window overlay-window-dictation" style={overlayStyle}>
+        {previewText ? (
+          <div className={`dictation-preview${dictationState.dictationState === 'done' ? ' dictation-preview-final' : ''}`}>
+            <p>{previewText}</p>
+          </div>
+        ) : null}
         <section
           className={`dictation-float-shell dictation-float-shell-${orbTone}${dictationProgress ? ' dictation-float-shell-with-progress' : ''}`}
           onMouseDown={async (e) => {
@@ -757,6 +763,13 @@ const MODEL_LIBRARY = [
     description: '會議中分辨同一來源裡的不同人（我方、我方 2…）。選用；沒有下載時只標示我方與遠端。',
   },
   {
+    key: 'punctuation',
+    label: '標點模型（CT-Transformer）',
+    sizeLabel: '下載 ~62 MB，解開 ~76 MB',
+    format: 'ONNX / sherpa-onnx',
+    description: '語音輸入沒有經過潤飾時補標點（只插標點、不改字）。選用；出處 FunASR。',
+  },
+  {
     key: 'vad',
     label: 'Silero VAD',
     sizeLabel: '~2 MB',
@@ -974,6 +987,8 @@ function isModelReady(status: ModelStatus | null, key: (typeof MODEL_LIBRARY)[nu
       return status?.vad ?? false;
     case 'speaker':
       return status?.speakerEmbedding ?? false;
+    case 'punctuation':
+      return status?.punctuation ?? false;
     default:
       return false;
   }

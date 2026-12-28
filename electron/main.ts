@@ -1,7 +1,8 @@
 import { readNativeFocusWindow, resolveNativeFocusGeometry } from './dictation-native-window.js';
 import { prepareAppleTranslation } from './apple-translation.js';
 import { mergeCommaSeparatedTerms } from './dictation-terms.js';
-import { polishDictationText, prewarmAppleIntelligence, runAppleIntelligence } from './apple-intelligence.js';
+import { prewarmAppleIntelligence, runAppleIntelligence } from './apple-intelligence.js';
+import { polishWithinLimits } from './dictation-polish.js';
 import { generateNativeMeetingInsights } from './meeting-insights.js';
 import { cancelRetranscribe, isRetranscribing, pickRetranscribeEngine, retranscribeMeeting, RETRANSCRIBE_NEEDS_MODEL, type RetranscribeCommand } from './meeting-retranscribe.js';
 import { FALLBACK_CONTEXT, generateMeetingNotes, NOTES_CALL_TIMEOUT_MS, warmNotesParts, type CachedPart } from './meeting-notes.js';
@@ -12,13 +13,13 @@ import { appBundleFromExecPath, canWriteInstallDir, prepareUpdate, readLeafHash,
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, Tray, nativeImage, screen, shell, systemPreferences } from 'electron';
 import type { MenuItemConstructorOptions, MessageBoxOptions } from 'electron';
 import { execFile, execFileSync } from 'node:child_process';
-import { appendFileSync, closeSync, existsSync, mkdirSync, open as fsOpenAsync, openSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs';
+import { appendFileSync, closeSync, constants as fsConstants, existsSync, mkdirSync, open as fsOpenAsync, openSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs';
 import { execSync } from 'node:child_process';
 import { basename, dirname, extname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { SidecarBridge } from './sidecar.js';
-import { SystemAudioCapture } from './system-audio-capture.js';
+import { SYSTEM_AUDIO_SAMPLE_RATE, SystemAudioCapture } from './system-audio-capture.js';
 import { NativeHotkeyBridge } from './native-hotkey.js';
 import { getActivateBehavior } from './activate-behavior.js';
 import { permissionTargets } from './permission-targets.js';
@@ -48,6 +49,7 @@ const preloadPath = isPackaged
 let settingsWindow: BrowserWindow | null = null;
 let overlayWindow: BrowserWindow | null = null;
 let overlaySuppressed = false;
+let dictationPreviewShown = false;
 let saveFilePath: string | null = null;
 let meetingTranscriptFilePath: string | null = null;
 let isQuitting = false;
@@ -112,6 +114,10 @@ const MIN_SUBTITLE_OVERLAY_WIDTH = 420;
 const MIN_SUBTITLE_OVERLAY_HEIGHT = 140;
 const DICTATION_OVERLAY_SIZE = 56;
 const DICTATION_OVERLAY_WIDTH = 288;
+// Once there are live words to show, the window grows upwards; the pill stays where it was. It must stay narrower than
+// MIN_SUBTITLE_OVERLAY_WIDTH, or it is remembered as the size of the subtitle window.
+const DICTATION_PREVIEW_OVERLAY_WIDTH = 400;
+const DICTATION_PREVIEW_OVERLAY_HEIGHT = 160;
 const DICTATION_WARNING_VISIBLE_MS = 2500;
 // A modifier-only hotkey (Ctrl, Fn) waits this long to tell dictation apart from a shortcut such as Ctrl+C. Speech before
 // the microphone opens is lost, so keep it short; override for tuning with BICAPTION_DICTATION_MODIFIER_START_MS.
@@ -721,6 +727,16 @@ function getDefaultDictationOverlayBounds(targetDisplay = getDictationTargetDisp
   } satisfies OverlayBounds;
 }
 
+function withDictationPreviewRoom(bounds: OverlayBounds): OverlayBounds {
+  if (!dictationPreviewShown) return bounds;
+  return {
+    x: bounds.x - Math.round((DICTATION_PREVIEW_OVERLAY_WIDTH - bounds.width) / 2),
+    y: bounds.y + bounds.height - DICTATION_PREVIEW_OVERLAY_HEIGHT,
+    width: DICTATION_PREVIEW_OVERLAY_WIDTH,
+    height: DICTATION_PREVIEW_OVERLAY_HEIGHT,
+  };
+}
+
 function getDictationOverlayBounds() {
   return getDefaultDictationOverlayBounds(getDictationTargetDisplay());
 }
@@ -751,18 +767,20 @@ async function handleDictationFinal(event: SidecarEvent) {
   const settings = loadSettings();
   const pasteTarget = pendingDictationPasteTarget;
   const polishingStarted = Date.now();
-  if (settings.dictationAppleIntelligenceEnabled) {
+  const recognised = event.finalText || event.literalTranscript;
+  const polishing = settings.dictationAppleIntelligenceEnabled;
+  if (polishing) {
     sendToWindows('sidecar:event', {type: 'dictation_state', mode: 'dictation', sessionId: event.sessionId,
       state: 'processing', detail: 'Apple 智慧潤飾中'} satisfies SidecarEvent);
   }
-  const polished = settings.dictationAppleIntelligenceEnabled ? await polishDictationText(event.finalText || event.literalTranscript, {
-    enabled: settings.dictationAppleIntelligenceEnabled,
+  const polished = polishing ? await polishWithinLimits(recognised, {
+    enabled: true,
     language: settings.dictationSourceLang,
     style: settings.dictationOutputStyle,
     glossary: settings.dictationProperNounCorrectionEnabled ? settings.dictationPersonalGlossary : '',
     maxExpansionRatio: settings.dictationMaxRewriteExpansionRatio,
-  }, request => runAppleIntelligence(getAppleIntelligencePath(), request)) : {text: event.finalText || event.literalTranscript, applied: false, fallbackReason: undefined};
-  if (settings.dictationAppleIntelligenceEnabled) {
+  }, (request, timeoutMs) => runAppleIntelligence(getAppleIntelligencePath(), request, timeoutMs)) : null;
+  if (polished) {
     traceMain(`dictation apple_intelligence result=${polished.fallbackReason ?? 'ok'} latencyMs=${Date.now() - polishingStarted}`);
     event = { ...event, finalText: polished.text,
       rewriteBackend: polished.fallbackReason ? event.rewriteBackend : 'apple-intelligence',
@@ -770,10 +788,11 @@ async function handleDictationFinal(event: SidecarEvent) {
       fallbackReason: polished.fallbackReason,
       latencyMs: event.latencyMs + Date.now() - polishingStarted };
   }
-  if (!settings.dictationAppleIntelligenceEnabled) {
+  // Not polished (off, or the polish gave the text back): local punctuation and numbers instead.
+  if (!polished || (polished.fallbackReason && polished.text === recognised)) {
     // Without the Apple polish nothing else marks questions, and the sidecar rules cannot tell them from statements.
-    const marked = applyQuestionMarks(event.finalText || event.literalTranscript);
-    if (marked !== (event.finalText || event.literalTranscript)) event = { ...event, finalText: marked };
+    const marked = applyQuestionMarks(event.localText ?? recognised);
+    if (marked !== recognised) event = { ...event, finalText: marked };
   }
   if (isCancelled()) return;
   // The polish above can take a while; a newer session may have started meanwhile. Its paste target and hotkey
@@ -839,7 +858,8 @@ function runAppleScript(lines: string[]) {
   });
 }
 
-async function getFrontmostFocusSnapshot(): Promise<FocusSnapshot | null> {
+/** `input` also asks where the focused text field is; only the overlay placement uses that, and it costs ~0.2 s. */
+async function getFrontmostFocusSnapshot({ input = true } = {}): Promise<FocusSnapshot | null> {
   const nativeWindowTask = readNativeFocusWindow();
   try {
     const output = (await runAppleScript([
@@ -865,6 +885,7 @@ async function getFrontmostFocusSnapshot(): Promise<FocusSnapshot | null> {
       'try',
       'set {windowWidth, windowHeight} to size of focusWindow',
       'end try',
+      ...(input ? [
       'try',
       'set inputElement to value of attribute "AXFocusedUIElement" of frontApp',
       'set inputRole to value of attribute "AXRole" of inputElement',
@@ -873,6 +894,7 @@ async function getFrontmostFocusSnapshot(): Promise<FocusSnapshot | null> {
       'set {inputWidth, inputHeight} to size of inputElement',
       'end if',
       'end try',
+      ] : []),
       'return appName & linefeed & windowTitle & linefeed & windowX & linefeed & windowY & linefeed & windowWidth & linefeed & windowHeight & linefeed & inputX & linefeed & inputY & linefeed & inputWidth & linefeed & inputHeight & linefeed & unix id of frontApp',
       'end tell',
     ])).trimEnd();
@@ -946,9 +968,9 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function getFrontmostFocusSnapshotWithRetry(attempts = 3, delayMs = 80): Promise<FocusSnapshot | null> {
+async function getFrontmostFocusSnapshotWithRetry(attempts = 3, delayMs = 80, options?: { input: boolean }): Promise<FocusSnapshot | null> {
   for (let index = 0; index < attempts; index += 1) {
-    const snapshot = await getFrontmostFocusSnapshot();
+    const snapshot = await getFrontmostFocusSnapshot(options);
     if (snapshot?.appName) {
       return snapshot;
     }
@@ -987,11 +1009,13 @@ async function checkPasteAllowed(expectedTarget: FocusSnapshot | null): Promise<
     return { ok: false, reason: 'accessibility_denied' };
   }
   if (expectedTarget) {
-    let currentFocus = await getFrontmostFocusSnapshotWithRetry();
+    const started = Date.now();
+    let currentFocus = await getFrontmostFocusSnapshotWithRetry(3, 80, { input: false });
     if (!currentFocus || !focusSnapshotsMatch(expectedTarget, currentFocus)) {
       await sleep(120);
-      currentFocus = await getFrontmostFocusSnapshotWithRetry(2, 60);
+      currentFocus = await getFrontmostFocusSnapshotWithRetry(2, 60, { input: false });
     }
+    traceMain(`dictation paste_check ms=${Date.now() - started}`);
     if (!currentFocus || !focusSnapshotsMatch(expectedTarget, currentFocus)) {
       return { ok: false, reason: currentFocus ? 'target_changed' : 'focus_unavailable' };
     }
@@ -1000,10 +1024,12 @@ async function checkPasteAllowed(expectedTarget: FocusSnapshot | null): Promise<
 }
 
 async function sendPasteShortcut() {
+  const started = Date.now();
   try {
     await runAppleScript([
       'tell application "System Events" to key code 9 using command down',
     ]);
+    traceMain(`dictation paste_send ms=${Date.now() - started}`);
     return true;
   } catch (error) {
     const code = error instanceof Error ? error.message.match(/\((-?\d+)\)/)?.[1] ?? 'unknown' : 'unknown';
@@ -1127,8 +1153,11 @@ async function prepareSession(config: CaptionConfig) {
 }
 
 const SCK_DEVICE_ID = '__screencapturekit__';
+// Bumped by every stop, so that a capture that becomes ready or fails late cannot touch what replaced it.
+let sckGeneration = 0;
 
 function startSystemAudioCapture(config: CaptionConfig): void {
+  if (sckPipePath) stopSystemAudioCapture(); // a leftover would keep recording, and would block this capture
   if (config.outputDeviceId !== SCK_DEVICE_ID) return;
 
   // In packaged mode, skip Electron's desktopCapturer-based SCK capture entirely.
@@ -1149,11 +1178,11 @@ function startSystemAudioCapture(config: CaptionConfig): void {
   execSync(`mkfifo "${pipePath}"`);
   sckPipePath = pipePath;
   config.sckPipePath = pipePath;
-  // Assume 48kHz — updated when capture actually starts.
-  config.sckSampleRate = 48000;
+  config.sckSampleRate = SYSTEM_AUDIO_SAMPLE_RATE;
 
   traceMain(`startSystemAudioCapture pipe=${pipePath}`);
 
+  const generation = sckGeneration;
   // Fire-and-forget: capture starts in background while sidecar also starts.
   // Sidecar opens pipe read end (blocks) → capture ready → opens write end → unblocks.
   systemAudioCapture.start((pcmBuffer) => {
@@ -1161,6 +1190,7 @@ function startSystemAudioCapture(config: CaptionConfig): void {
       try { writeSync(sckPipeFd, pcmBuffer); } catch { /* pipe closed */ }
     }
   }).then((sampleRate) => {
+    if (generation !== sckGeneration) return; // stopped while starting: the session failed or ended
     traceMain(`startSystemAudioCapture ready sampleRate=${sampleRate}`);
     // Open write end of pipe via callback-based fs.open (non-blocking via libuv).
     // This blocks in the libuv thread pool until sidecar opens the read end.
@@ -1170,24 +1200,31 @@ function startSystemAudioCapture(config: CaptionConfig): void {
           traceMain(`startSystemAudioCapture pipe open error: ${err}`);
           return;
         }
+        if (generation !== sckGeneration) {
+          closeSync(fd);
+          return;
+        }
         sckPipeFd = fd;
         traceMain(`startSystemAudioCapture pipe fd=${fd} opened`);
       });
     }
   }).catch((err) => {
+    if (generation !== sckGeneration) return;
     traceMain(`startSystemAudioCapture failed: ${err}`);
-    // Clean up so next start() attempt doesn't throw "already running".
-    systemAudioCapture.stop();
+    stopSystemAudioCapture();
   });
 }
 
 function stopSystemAudioCapture(): void {
+  sckGeneration += 1;
   systemAudioCapture.stop();
   if (sckPipeFd !== null) {
     try { closeSync(sckPipeFd); } catch { /* ignore */ }
     sckPipeFd = null;
   }
   if (sckPipePath) {
+    // Whoever is still blocked opening the pipe (our writer or the sidecar's reader) is let go before it disappears.
+    try { closeSync(openSync(sckPipePath, fsConstants.O_RDWR | fsConstants.O_NONBLOCK)); } catch { /* ignore */ }
     try { unlinkSync(sckPipePath); } catch { /* ignore */ }
     sckPipePath = null;
   }
@@ -1201,6 +1238,8 @@ function clearActiveSession(sessionId?: string) {
     activeSessionId = null;
     pendingDictationStop = false;
     pendingDictationPasteTarget = null;
+    // Every way a session ends passes here, including a failed start: nothing may keep capturing after it.
+    if (sckPipePath) stopSystemAudioCapture();
   }
 }
 
@@ -1335,6 +1374,7 @@ function reportDictationNotStarted(sessionId: string = randomUUID()) {
 
 async function startDictationFromHotkey() {
   dictationOverlaySuppressed = false;
+  dictationPreviewShown = false;
   // Speaking takes seconds; use that time to load the on-device polish model so releasing the key does not wait for it.
   if (loadSettings().dictationAppleIntelligenceEnabled) {
     void prewarmAppleIntelligence(getAppleIntelligencePath()).then(ok => traceMainVerbose(`dictation apple_intelligence prewarm=${ok}`));
@@ -1367,7 +1407,7 @@ async function startDictationFromHotkey() {
     if (dictationSnapshotPending) {
       revealOverlay();
     } else if (!dictationOverlaySuppressed && overlayMode === 'dictation' && overlayWindow && !overlayWindow.isDestroyed()) {
-      overlayWindow.setBounds(getDictationOverlayBounds()); // the timeout already showed it; re-anchor on the real target
+      overlayWindow.setBounds(withDictationPreviewRoom(getDictationOverlayBounds())); // the timeout already showed it; re-anchor on the real target
     }
   });
   // A meeting or an earlier take may still be closing (seconds); this press has to wait for it, not vanish.
@@ -1574,7 +1614,7 @@ function showDictationOverlay() {
     if (isSubtitleSizedBounds(currentBounds)) {
       subtitleOverlayBoundsCache = currentBounds;
     }
-    const bounds = getDictationOverlayBounds();
+    const bounds = withDictationPreviewRoom(getDictationOverlayBounds());
     traceMain(`dictation overlay_bounds=${JSON.stringify(bounds)} display=${getDictationTargetDisplay().id}`);
     overlayWindow.setBounds(bounds);
   }
@@ -1900,6 +1940,18 @@ function bindBridge() {
       }
     }
     forwardEvent(event);
+  });
+  // Live words only go to BiCaption's own windows. Delivery (clipboard, paste, history) reads dictation_final alone.
+  bridge.on('dictation_partial', (event: SidecarEvent) => {
+    if (event.type !== 'dictation_partial' || activeSessionMode !== 'dictation' || event.sessionId !== activeSessionId
+      || dictationOverlaySuppressed || cancelledDictationSessions.has(event.sessionId)) {
+      return;
+    }
+    if (event.text && !dictationPreviewShown) {
+      dictationPreviewShown = true;
+      if (!dictationSnapshotPending && overlayMode === 'dictation') showDictationOverlay();
+    }
+    sendToWindows('sidecar:event', event);
   });
   bridge.on('dictation_final', (event: SidecarEvent) => {
     if (event.type === 'dictation_final' && cancelledDictationSessions.has(event.sessionId)) {
