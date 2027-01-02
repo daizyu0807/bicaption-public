@@ -4,7 +4,7 @@ macOS 即時雙語字幕、會議逐字稿與按住說話的語音輸入工具�
 
 Live bilingual captions, meeting transcripts, and hold-to-talk dictation for macOS.
 
-[繁體中文](#繁體中文) · [English](#english) · [下載 / Download](https://github.com/daizyu0807/bicaption-public/releases/latest)
+[繁體中文](#繁體中文) · [English](#english) · [產品頁 / Website](https://daizyu0807.github.io/bicaption-public/) · [下載 / Download](https://github.com/daizyu0807/bicaption-public/releases/latest)
 
 ## 繁體中文
 
